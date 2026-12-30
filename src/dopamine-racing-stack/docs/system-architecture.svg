@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="550" viewBox="0 0 1320 550">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#476177"/>
+    </marker>
+    <style>
+      .stage {font-family:Arial,Helvetica,sans-serif;font-size:17px;font-weight:700;letter-spacing:1.3px;fill:#526171}
+      .label {font-family:Arial,Helvetica,sans-serif;font-size:21px;font-weight:700;fill:#172e45}
+      .sub {font-family:Arial,Helvetica,sans-serif;font-size:16px;fill:#42566a}
+      .wire {fill:none;stroke:#476177;stroke-width:2.3;stroke-linejoin:round;stroke-linecap:round;marker-end:url(#arrow)}
+      .optional {fill:none;stroke:#7e8e9c;stroke-width:2;stroke-dasharray:6 5;stroke-linejoin:round;stroke-linecap:round;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="1320" height="550" fill="#ffffff" rx="16"/>
+  <rect x="18" y="20" width="250" height="510" rx="15" fill="#f7f9fc"/>
+  <rect x="280" y="20" width="250" height="510" rx="15" fill="#f2f6fc"/>
+  <rect x="542" y="20" width="250" height="510" rx="15" fill="#f2f6fc"/>
+  <rect x="804" y="20" width="250" height="510" rx="15" fill="#f2f6fc"/>
+  <rect x="1066" y="20" width="236" height="510" rx="15" fill="#f7f9fc"/>
+  <g text-anchor="middle" class="stage">
+    <text x="143" y="55">INPUTS</text>
+    <text x="405" y="55">ESTIMATION</text>
+    <text x="667" y="55">PLANNING</text>
+    <text x="929" y="55">DECISION</text>
+    <text x="1184" y="55">CONTROL</text>
+  </g>
+  <!-- Connections: solid arrows are core data flow; dashed arrows are additional inputs. -->
+  <g>
+    <path fill="none" stroke="#476177" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" d="M250 166 H298"/>
+    <path fill="none" stroke="#476177" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" d="M250 350 H298"/>
+    <path fill="none" stroke="#476177" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" d="M250 166 H274 V314 H298"/>
+    <path fill="none" stroke="#476177" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" d="M512 166 H535 V236 H560"/>
+    <path fill="none" stroke="#476177" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" d="M512 350 H535 V284 H560"/>
+    <path fill="none" stroke="#476177" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" d="M774 260 H822"/>
+    <path fill="none" stroke="#476177" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" d="M1036 260 H1059 V171 H1084"/>
+    <path fill="none" stroke="#476177" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" d="M1184 230 V304"/>
+    <path fill="none" stroke="#7e8e9c" stroke-width="2.1" stroke-dasharray="6 5" stroke-linejoin="round" stroke-linecap="round" d="M143 414 V476 H667 V324"/>
+    <path fill="none" stroke="#7e8e9c" stroke-width="2.1" stroke-dasharray="6 5" stroke-linejoin="round" stroke-linecap="round" d="M143 112 V84 H1184 V112"/>
+    <path fill="none" stroke="#7e8e9c" stroke-width="2.1" stroke-dasharray="6 5" stroke-linejoin="round" stroke-linecap="round" d="M405 112 V99 H929 V196"/>
+    <path fill="none" stroke="#7e8e9c" stroke-width="2.1" stroke-dasharray="6 5" stroke-linejoin="round" stroke-linecap="round" d="M405 404 V451 H929 V324"/>
+  </g>
+  <!-- Input boxes -->
+  <g text-anchor="middle">
+    <rect x="36" y="112" width="214" height="108" rx="11" fill="#ffffff" stroke="#b7c5d4" stroke-width="1.6"/>
+    <text class="label" x="143" y="149"><tspan x="143">LiDAR /</tspan><tspan x="143" dy="25">Vehicle State</tspan></text>
+    <text class="sub" x="143" y="201">Scan and odometry</text>
+    <rect x="36" y="296" width="214" height="118" rx="11" fill="#ffffff" stroke="#b7c5d4" stroke-width="1.6"/>
+    <text class="label" x="143" y="334"><tspan x="143">Track Map &amp;</tspan><tspan x="143" dy="25">Global Raceline</tspan></text>
+    <text class="sub" x="143" y="391">Precomputed waypoints</text>
+
+    <rect x="298" y="112" width="214" height="108" rx="11" fill="#ffffff" stroke="#8ca7bf" stroke-width="1.6"/>
+    <text class="label" x="405" y="149"><tspan x="405">Perception &amp;</tspan><tspan x="405" dy="25">Tracking</tspan></text>
+    <text class="sub" x="405" y="201">Obstacle estimates</text>
+    <rect x="298" y="296" width="214" height="108" rx="11" fill="#ffffff" stroke="#8ca7bf" stroke-width="1.6"/>
+    <text class="label" x="405" y="343">Localization</text>
+    <text class="sub" x="405" y="374">Estimated vehicle pose</text>
+
+    <rect x="560" y="196" width="214" height="128" rx="11" fill="#dceafb" stroke="#3470aa" stroke-width="2.4"/>
+    <text class="label" x="667" y="237">Rolling Replan</text>
+    <text class="sub" x="667" y="266"><tspan x="667">Local planner</tspan><tspan x="667" dy="23">Avoidance trajectory</tspan></text>
+    <rect x="822" y="196" width="214" height="128" rx="11" fill="#ffffff" stroke="#8ca7bf" stroke-width="1.6"/>
+    <text class="label" x="929" y="244">State Machine</text>
+    <text class="sub" x="929" y="274"><tspan x="929">Driving mode and</tspan><tspan x="929" dy="23">target path selection</tspan></text>
+
+    <rect x="1084" y="112" width="200" height="118" rx="11" fill="#dceafb" stroke="#3470aa" stroke-width="2.4"/>
+    <text class="label" x="1184" y="149"><tspan x="1184">Pure Pursuit /</tspan><tspan x="1184" dy="25">Racing GAP</tspan></text>
+    <text class="sub" x="1184" y="209">Steering and speed</text>
+    <rect x="1084" y="304" width="200" height="110" rx="11" fill="#ffffff" stroke="#8ca7bf" stroke-width="1.6"/>
+    <text class="label" x="1184" y="344"><tspan x="1184">F1TENTH</tspan><tspan x="1184" dy="25">Simulator / VESC</tspan></text>
+    <text class="sub" x="1184" y="391">Vehicle actuation</text>
+  </g>
+  <g class="sub">
+    <path d="M822 477 h36" fill="none" stroke="#476177" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>
+    <text x="866" y="482">Primary flow</text>
+    <path d="M822 502 h36" fill="none" stroke="#7e8e9c" stroke-width="2.1" stroke-dasharray="6 5" stroke-linejoin="round" stroke-linecap="round"/>
+    <text x="866" y="507">Additional input</text>
+  </g>
+
+  <g><polygon fill="#476177" points="298,166 288,161 288,171"/><polygon fill="#476177" points="298,350 288,345 288,355"/><polygon fill="#476177" points="298,314 288,309 288,319"/><polygon fill="#476177" points="560,236 550,231 550,241"/><polygon fill="#476177" points="560,284 550,279 550,289"/><polygon fill="#476177" points="822,260 812,255 812,265"/><polygon fill="#476177" points="1084,171 1074,166 1074,176"/><polygon fill="#476177" points="1184,304 1179,294 1189,294"/><polygon fill="#7e8e9c" points="667,324 662,334 672,334"/><polygon fill="#7e8e9c" points="1184,112 1179,102 1189,102"/><polygon fill="#7e8e9c" points="929,196 924,186 934,186"/><polygon fill="#7e8e9c" points="929,324 924,334 934,334"/><polygon fill="#476177" points="858,477 848,472 848,482"/><polygon fill="#7e8e9c" points="858,502 848,497 848,507"/></g>
+</svg>

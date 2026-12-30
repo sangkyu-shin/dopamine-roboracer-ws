@@ -32,22 +32,7 @@ https://github.com/user-attachments/assets/d4cfdb43-6e57-46bd-81b5-4ae4170bf8ac
 
 ## System Architecture
 
-```mermaid
-flowchart TD
-    L["LiDAR / Vehicle State"] --> P["Perception & Tracking"]
-    L --> X["Localization"]
-    M["Track Map & Global Raceline"] --> X
-    M --> R["Rolling Replan / Local Planner"]
-    P --> R
-    X --> R
-    P --> S["State Machine"]
-    X --> S
-    R --> S
-    S --> C["Pure Pursuit / Racing GAP Controller"]
-    L --> C
-    C --> A["Steering & Speed Command"]
-    A --> V["F1TENTH Simulator / VESC"]
-```
+![System architecture showing the flow from LiDAR and track inputs through estimation, rolling replanning, state management, and vehicle control.](src/dopamine-racing-stack/docs/system-architecture.png)
 
 ### Rolling Replan
 
