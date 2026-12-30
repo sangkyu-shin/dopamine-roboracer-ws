@@ -1,0 +1,26 @@
+[
+  {
+    "path": ".",
+    "commit": "1858fbd67c338d4c8d0a55dd56372051d7b1ffeb",
+    "remote": "https://github.com/HMCL-UNIST/unicorn-racing-stack.git",
+    "note": "Working-tree snapshot includes local edits; commit is provenance only."
+  },
+  {
+    "path": "race_utils/dopamine_gym",
+    "commit": "5a5ec3cbc9c57966b83e8cbbf54e5d167da09467",
+    "remote": "https://github.com/jeongsang-ryu/unicorn-gym.git",
+    "note": "Working-tree snapshot includes local edits; commit is provenance only."
+  },
+  {
+    "path": "race_utils/raycaster",
+    "commit": "5d371e7e4c6bfb6c1681fc9fd59b80d48ebd3e08",
+    "remote": "https://github.com/jeongsang-ryu/2D-RayCaster.git",
+    "note": "Working-tree snapshot includes local edits; commit is provenance only."
+  },
+  {
+    "path": "state_estimation/kiss_icp_localization",
+    "commit": "09d08d79c8ec3c1acc2281b8ed9f1d4ab61d8bf6",
+    "remote": "https://github.com/freshleesh/kiss_icp_localization.git",
+    "note": "Working-tree snapshot includes local edits; commit is provenance only."
+  }
+]

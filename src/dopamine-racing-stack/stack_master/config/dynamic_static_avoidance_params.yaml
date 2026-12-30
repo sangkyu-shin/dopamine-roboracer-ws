@@ -1,0 +1,81 @@
+# Opt-in close-range dynamic obstacle avoidance.
+# This file has no runtime effect while dynamic_static_avoidance_enabled:=false.
+
+dynamic_avoidance_planner:
+  ros__parameters:
+    # Required controls -----------------------------------------------------
+    # Safe persisted default. race.launch.xml overrides this only when its
+    # same-named launch argument is explicitly set to true.
+    dynamic_static_avoidance_enabled: false
+
+    # Ignore a dynamic obstacle while its forward Frenet gap is greater than
+    # this value. At or below it, create and continuously repair a rolling path.
+    dynamic_static_trigger_distance_m: 4.0
+
+    # Maximum positive acceleration commanded along the selected avoidance
+    # path. The state machine applies the same value after velocity replanning.
+    dynamic_static_acceleration_mps2: 1.5
+
+    # Dynamic-specific safety/stability tuning -----------------------------
+    dynamic_static_release_hysteresis_m: 1.0
+    dynamic_static_prediction_sec: 0.25
+    dynamic_static_extra_margin_m: 0.10
+    dynamic_static_tracking_hold_sec: 0.40
+
+    # Rolling-replan geometry. These mirror the static rolling planner's
+    # tuning surfaces but are isolated here for dynamic avoidance.
+    rolling_preview_time_sec: 2.5
+    rolling_horizon_min_m: 12.0
+    rolling_horizon_max_m: 30.0
+    rolling_approach_time_sec: 1.2
+    rolling_approach_min_m: 4.5
+    rolling_approach_max_m: 8.0
+    rolling_return_time_sec: 1.4
+    rolling_return_min_m: 4.0
+    rolling_return_max_m: 10.0
+    rolling_hold_buffer_m: 0.70
+    rolling_longitudinal_margin_m: 0.20
+    rolling_max_expansions: 8
+    rolling_rejoin_tolerance_m: 0.08
+    rolling_path_tracking_tolerance_m: 0.30
+    rolling_start_slope_limit: 0.60
+    rolling_start_curvature_limit: 1.50
+    rolling_side_switch_penalty: 2.0
+    rolling_max_path_curvature: 0.0
+    rolling_boundary_margin_m: 0.0
+    rolling_relaxed_margin_fallback: false
+    # race.launch.xml applies dynamic_static_score_fallback_on_empty last.
+    # The rolling-replan wrapper forwards its shared fallback argument there.
+    rolling_static_score_fallback_on_empty: false
+    rolling_debug_log: false
+
+    # Candidate generation and scoring.
+    score_candidate_clearances: "0.30,0.45,0.60,0.75"
+    score_return_distance: 5.0
+    score_min_speed: 1.0
+    score_obstacle_weight: 12.0
+    score_boundary_weight: 4.0
+    score_curvature_weight: 2.0
+    score_deviation_weight: 0.35
+    score_outside_weight: 30.0
+    score_switch_penalty: 0.75
+    score_collision_margin_m: 0.10
+    score_cluster_enabled: true
+    score_cluster_horizon_m: 12.0
+    score_cluster_gap_m: 6.0
+    score_debug_log: false
+
+state_machine:
+  ros__parameters:
+    # Required controls are repeated for the consumer that selects the path.
+    dynamic_static_avoidance_enabled: false
+    dynamic_static_trigger_distance_m: 5.0
+    dynamic_static_acceleration_mps2: 2.0
+
+    # Optional hard speed ceiling. 0.0 disables the ceiling; acceleration is
+    # still limited by dynamic_static_acceleration_mps2.
+    dynamic_static_speed_cap_mps: 0.0
+
+    # Accept repaired paths promptly and tolerate short tracker dropouts.
+    dynamic_static_tracking_hold_sec: 0.40
+    dynamic_avoidance_planner.hyst_timer_sec: 0.0

@@ -1,0 +1,56 @@
+# Tuning for race_static_rolling_replan.launch.xml only.
+# The rolling planner keeps a valid active path and repairs its future suffix
+# whenever a newly tracked static obstacle intersects the avoidance/rejoin path.
+# Per-obstacle score_* parameters are intentionally loaded from
+# static_score_params.yaml by race_static_rolling_replan.launch.xml so that the
+# scored and rolling experiments use exactly the same avoidance criteria.
+static_avoidance_planner:
+  ros__parameters:
+    rolling_preview_time_sec: 2.5
+    rolling_horizon_min_m: 18.0
+    rolling_horizon_max_m: 30.0
+    rolling_approach_time_sec: 2.2
+    rolling_approach_min_m: 4.0
+    rolling_approach_max_m: 12.0
+    rolling_return_time_sec: 2.2
+    rolling_return_min_m: 4.0
+    rolling_return_max_m: 12.0
+
+    rolling_hold_buffer_m: 0.70
+    rolling_longitudinal_margin_m: 0.20
+    rolling_max_expansions: 8
+    rolling_rejoin_tolerance_m: 0.08
+    rolling_path_tracking_tolerance_m: 0.2
+    rolling_start_slope_limit: 0.60
+    rolling_start_curvature_limit: 1.50
+    # The shared static-score switch penalty is the only side-change penalty.
+    rolling_side_switch_penalty: 0.0
+    rolling_max_path_curvature: 0.0  # 0 disables the optional hard curvature limit.
+    # Match static-score boundary selection as closely as possible while still
+    # hard-rejecting a rolling path whose vehicle footprint leaves the track.
+    rolling_boundary_margin_m: 0.0
+
+    # Do not bypass the shared static-score collision margin with a zero-margin retry.
+    rolling_relaxed_margin_fallback: false
+    # If every whole-horizon rolling candidate is rejected, keep scoring and
+    # publishing the current obstacle's single-target static-score candidates.
+    rolling_static_score_fallback_on_empty: true
+    # With launch override fallback=false, publish an empty avoidance path and
+    # keep retrying rolling candidates instead of requesting Racing GAP.
+    rolling_empty_path_search_enabled: true
+    # Delay empty-path crawl until nearby, or earlier when braking needs it.
+    rolling_search_entry_distance_m: 2.5
+    rolling_search_reaction_time_sec: 0.25
+    rolling_search_deceleration_mps2: 3.0
+    rolling_search_stop_margin_m: 0.55
+    # Used only when the launch argument overrides the fallback above to false.
+    # GAP handles the blocked obstacle, then this planner validates and publishes
+    # a smooth return-only spline for the normal waypoint controller.
+    rolling_gap_return_spline_enabled: true
+    rolling_gap_return_pass_margin_m: 0.05
+    rolling_gap_return_boundary_margin_m: 0.05
+    rolling_gap_return_scan_margin_m: 0.08
+    rolling_gap_return_scan_horizon_m: 4.0
+    rolling_gap_return_max_curvature: 1.50
+    rolling_gap_return_max_progress_step_m: 0.75
+    rolling_debug_log: false

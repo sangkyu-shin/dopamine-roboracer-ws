@@ -1,0 +1,12 @@
+# Opt-in fitted-cluster size clamp for the rolling static-avoidance experiment.
+#
+# false: preserve the detector's legacy behavior exactly:
+#   - min_size_m remains the lower bound used during square fitting;
+#   - detections larger than max_size_m are discarded by checkObstacles().
+# true: retain the legacy oversized/merged-cluster rejection, then clamp each
+# accepted fitted cluster before its center and Frenet footprint are calculated.
+detect:
+  ros__parameters:
+    normal_cluster_size_clamp_enabled: false
+    normal_cluster_min_size_m: 0.30
+    normal_cluster_max_size_m: 0.40

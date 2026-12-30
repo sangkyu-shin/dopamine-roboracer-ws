@@ -1,0 +1,17 @@
+# Shared static-avoidance apex hold and L1 return-suffix guard.
+#
+# false: preserve the existing planner geometry and controller L1 behavior.
+# true:  hold lateral offset through the obstacle rear edge + 0.70 m, and
+#        prevent L1 from looking into the return suffix until the rear edge
+#        has passed the ego Frenet reference.
+# Change this one value to true/false; /** applies it to both the static
+# planner and controller, including every static experiment wrapper.
+/**:
+  ros__parameters:
+    static_hold_l1_enabled: true
+    static_hold_after_obstacle_m: 0.90
+
+controller_manager:
+  ros__parameters:
+    static_hold_l1_min_distance_m: 0.40
+    static_hold_obstacle_horizon_m: 20.0

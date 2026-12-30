@@ -1,0 +1,4 @@
+# Empty, node-agnostic parameter overlay used as the default when a launch
+# wrapper does not need to override controller parameters.
+/**:
+  ros__parameters: {}

@@ -1,0 +1,122 @@
+<?xml version="1.0"?>
+<!-- Internal support graph. Use race.launch.xml or race_static_rolling_replan.launch.xml. -->
+<launch>
+  <arg name="map" default="f" description="Map name (folder in stack_master/maps/)" />
+  <arg name="sim" default="true" description="Use simulator (true) or real hardware (false)" />
+  <arg name="localization" default="cartographer" description="Localization algorithm for real hardware: cartographer | pf | pf_imu | kiss" />
+  <arg name="virtual" default="$(var sim)" description="Inject a virtual opponent + static obstacles (on by default in sim, off on the real car; e.g. virtual:=true to overlay a virtual opponent onto the real LiDAR)" />
+  <arg name="ot_planner" default="predictive_spliner" description="overtake planner the state machine listens to (ROS1 default = predictive_spliner: listens to BOTH /planner/avoidance/otwpnts (dynamic) AND /planner/avoidance/static_otwpnts (static))" />
+  <arg name="control_topic" default="/local_waypoints" description="WpntArray the controller follows: /local_waypoints (state-machine output w/ avoidance) or /global_waypoints (robust raceline)" />
+  <arg name="force_static_avoidance_path" default="false" description="Use available static avoidance path without free-Frenet rejection" />
+  <arg name="force_static_min_speed_mps" default="0.0" description="Minimum speed for forced static avoidance [m/s]" />
+  <arg name="static_avoidance_abort_on_empty" default="false" description="Leave forced static OVERTAKE immediately when the planner has no safe path" />
+  <arg name="static_avoidance_downscale_factor" default="0.10" description="High-speed steering reduction during selected static avoidance; 0.45 exactly matches prior driving" />
+  <arg name="static_hold_l1_params_file" default="$(find-pkg-share stack_master)/config/static_hold_l1_params.yaml" description="Shared opt-in static apex-hold and L1 return-suffix guard parameters" />
+  <arg name="recovery_static_obstacle_priority" default="false" description="During RECOVERY, prioritize static-obstacle OVERTAKE/TRAILING over recovery re-entry" />
+  <arg name="dynamic_static_avoidance_enabled" default="false" description="Use close-range rolling replanning for dynamic obstacles; false preserves the existing dynamic planner/TRAILING behavior" />
+  <arg name="dynamic_static_score_fallback_on_empty" default="false" description="Use static-score fallback for dynamic rolling failures and suppress dynamic GAP/SEARCH requests" />
+  <arg name="dynamic_static_params_file" default="$(find-pkg-share stack_master)/config/dynamic_static_avoidance_params.yaml" description="ROS parameter YAML for predicted/inflated dynamic-obstacle avoidance tuning" />
+  <arg name="obstacle_size_clamp_params_file" default="$(find-pkg-share stack_master)/config/empty_ros_params.yaml" description="Optional detector cluster-size clamp overlay; empty preserves standard behavior" />
+  <arg name="rviz" default="true" description="Start RViz with the simulator" />
+  <arg name="keyboard_teleop" default="false" description="Start keyboard teleop and make the mux honour /joy_keyboard" />
+  <arg name="static_obstacles" default="" description="Initial static obstacles as x,y;x,y in map frame" />
+  <arg name="static_obstacle_size" default="0.3" description="Square obstacle side length in meters" />
+  <arg name="metrics" default="false" description="Record simulation metrics to metrics_out" />
+  <arg name="metrics_out" default="/tmp/dopamine_metrics.csv" description="CSV path for simulation metrics" />
+  <arg name="metrics_label" default="race" description="Label stored in simulation metrics" />
+  <arg name="accel_boost_enabled" default="false" description="Enable clear-straight acceleration boost after the normal controller" />
+  <arg name="accel_boost_gain" default="0.65" description="Fraction of target-current speed gap added to the command" />
+  <arg name="accel_boost_max_extra_speed" default="1.5" description="Maximum extra target speed added by boost [m/s]" />
+  <arg name="accel_boost_speed_margin" default="0.25" description="Minimum target-current speed gap required for boost [m/s]" />
+  <arg name="accel_boost_min_front_dist" default="1.2" description="Minimum front LiDAR clearance required for boost [m]" />
+  <arg name="accel_boost_front_fov_deg" default="20.0" description="Centered front LiDAR FOV used for boost clearance [deg]" />
+  <arg name="accel_boost_curvature_max" default="0.2" description="Maximum local curvature allowed for boost" />
+  <arg name="accel_boost_steer_max" default="0.25" description="Maximum absolute steering command allowed for boost [rad]" />
+  <arg name="accel_boost_risk_max" default="0.8" description="Maximum filtered risk allowed for boost" />
+  <arg name="accel_boost_debug_log" default="false" description="Log acceleration boost diagnostics periodically" />
+  <arg name="controller_override_params_file" default="$(find-pkg-share stack_master)/config/empty_ros_params.yaml" description="Optional late controller parameter overlay for experiment wrappers" />
+  <arg name="state_machine_override_params_file" default="$(find-pkg-share stack_master)/config/empty_ros_params.yaml" description="Optional late state-machine parameter overlay for experiment wrappers" />
+  <arg name="vis_lane_change" default="false" description="Show lane_change_planner's matplotlib lane-visualization window at startup (blocks on plt.show()); off by default" />
+  <let name="racecar_version" value="SIM" if="$(var sim)" />
+  <let name="racecar_version" value="CAR" unless="$(var sim)" />
+  <include file="$(find-pkg-share stack_master)/launch/base_system.launch.xml">
+    <arg name="map" value="$(var map)" />
+    <arg name="sim" value="$(var sim)" />
+    <arg name="localization" value="$(var localization)" />
+    <arg name="virtual" value="$(var virtual)" />
+    <arg name="rviz" value="$(var rviz)" />
+    <arg name="keyboard_teleop" value="$(var keyboard_teleop)" />
+    <arg name="static_obstacles" value="$(var static_obstacles)" />
+    <arg name="static_obstacle_size" value="$(var static_obstacle_size)" />
+  </include>
+  <node pkg="perception" exec="detect" name="detect" output="screen">
+    <param from="$(find-pkg-share stack_master)/config/opponent_tracker_params.yaml" />
+    <param from="$(var obstacle_size_clamp_params_file)" />
+    <param name="map" value="$(var map)" />
+  </node>
+  <let name="tracking_out" value="/tracking/obstacles_raw" if="$(var virtual)" />
+  <let name="tracking_out" value="/tracking/obstacles" unless="$(var virtual)" />
+  <node pkg="perception" exec="tracking_node" name="tracking" output="screen">
+    <param from="$(find-pkg-share stack_master)/config/opponent_tracker_params.yaml" />
+    <remap from="/tracking/obstacles" to="$(var tracking_out)" />
+  </node>
+  <node pkg="state_machine" exec="state_machine" name="state_machine" output="screen">
+    <param from="$(find-pkg-share stack_master)/config/state_machine_params.yaml" />
+    <param name="sim" value="$(var sim)" />
+    <param name="racecar_version" value="$(var racecar_version)" />
+    <param name="timetrials_only" value="false" />
+    <param name="ot_planner" value="$(var ot_planner)" />
+    <param name="map" value="$(var map)" />
+    <param name="force_static_avoidance_path" value="$(var force_static_avoidance_path)" />
+    <param name="force_static_min_speed_mps" value="$(var force_static_min_speed_mps)" />
+    <param name="static_avoidance_abort_on_empty" value="$(var static_avoidance_abort_on_empty)" />
+    <param name="recovery_static_obstacle_priority" value="$(var recovery_static_obstacle_priority)" />
+    <param from="$(var dynamic_static_params_file)" />
+    <param name="dynamic_static_avoidance_enabled" value="$(var dynamic_static_avoidance_enabled)" />
+    <param from="$(var state_machine_override_params_file)" />
+  </node>
+  <node pkg="recovery_spliner" exec="recovery_spliner_node" name="recovery_spliner_node" output="screen" />
+  <node pkg="spliner" exec="start_spline_node_v2" name="start_planner" output="screen" />
+  <group unless="$(var dynamic_static_avoidance_enabled)">
+    <node pkg="lane_change_planner" exec="change_avoidance_node" name="planner_change" output="screen">
+      <param name="vis" value="$(var vis_lane_change)" />
+      <param from="$(var dynamic_static_params_file)" />
+      <param name="dynamic_static_avoidance_enabled" value="false" />
+    </node>
+    <node pkg="lane_change_planner" exec="update_waypoints" name="waypoint_updater" output="screen" />
+  </group>
+  <group if="$(var dynamic_static_avoidance_enabled)">
+    <node pkg="spliner" exec="dynamic_rolling_avoidance_node" name="dynamic_avoidance_planner" output="screen">
+      <param from="$(var dynamic_static_params_file)" />
+      <param from="$(var static_hold_l1_params_file)" />
+      <param name="dynamic_static_avoidance_enabled" value="true" />
+      <param name="rolling_static_score_fallback_on_empty" value="$(var dynamic_static_score_fallback_on_empty)" />
+      <param name="score_sector_config_file" value="$(var static_score_sector_config_file)" />
+    </node>
+  </group>
+  <node pkg="gp_traj_predictor" exec="opponent_trajectory" name="OpponentHalflap" output="screen" />
+  <node pkg="gp_traj_predictor" exec="gaussian_process_opp_traj" name="GP_trajectory" output="screen" launch-prefix="taskset -c 1" />
+  <node pkg="gp_traj_predictor" exec="opp_prediction" name="opponent_propagation_predictor" output="screen" />
+  <node pkg="controller" exec="controller_manager" name="controller_manager" output="screen">
+    <param from="$(find-pkg-share stack_master)/config/controller.yaml" />
+    <param from="$(var static_hold_l1_params_file)" />
+    <param name="save_yaml_path" value="$(find-pkg-share stack_master)/config/controller.yaml" />
+    <param name="sim" value="$(var sim)" />
+    <param name="accel_boost_enabled" value="$(var accel_boost_enabled)" />
+    <param name="accel_boost_gain" value="$(var accel_boost_gain)" />
+    <param name="accel_boost_max_extra_speed" value="$(var accel_boost_max_extra_speed)" />
+    <param name="accel_boost_speed_margin" value="$(var accel_boost_speed_margin)" />
+    <param name="accel_boost_min_front_dist" value="$(var accel_boost_min_front_dist)" />
+    <param name="accel_boost_front_fov_deg" value="$(var accel_boost_front_fov_deg)" />
+    <param name="accel_boost_curvature_max" value="$(var accel_boost_curvature_max)" />
+    <param name="accel_boost_steer_max" value="$(var accel_boost_steer_max)" />
+    <param name="accel_boost_risk_max" value="$(var accel_boost_risk_max)" />
+    <param name="accel_boost_debug_log" value="$(var accel_boost_debug_log)" />
+    <param name="static_avoidance_downscale_factor" value="$(var static_avoidance_downscale_factor)" />
+    <param from="$(var controller_override_params_file)" />
+  </node>
+  <node pkg="stack_master" exec="simulation_metrics_node.py" name="simulation_metrics" output="screen" if="$(var metrics)">
+    <param name="out_path" value="$(var metrics_out)" />
+    <param name="label" value="$(var metrics_label)" />
+  </node>
+</launch>

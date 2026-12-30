@@ -1,0 +1,54 @@
+<?xml version="1.0"?>
+<!-- Rolling-only distribution entrypoint. -->
+<launch>
+  <arg name="map" default="cat5" />
+  <arg name="sim" default="true" />
+  <arg name="localization" default="pf" description="Real-car localization: pf | pf_imu | cartographer | kiss" />
+  <arg name="virtual" default="$(var sim)" />
+  <arg name="rviz" default="true" />
+  <arg name="keyboard_teleop" default="false" />
+  <arg name="static_obstacles" default="" />
+  <arg name="static_obstacle_size" default="0.3" />
+  <arg name="metrics" default="false" />
+  <arg name="metrics_out" default="/tmp/dopamine_static_rolling_replan_metrics.csv" />
+  <arg name="metrics_label" default="static_rolling_replan" />
+  <arg name="min_speed" default="1.5" description="Minimum forced static-avoidance speed [m/s]" />
+  <arg name="rolling_params_file" default="$(find-pkg-share stack_master)/config/rolling_static_avoidance_params.yaml" />
+  <arg name="rolling_static_score_fallback_on_empty" default="false" description="Use static-score fallback for static and dynamic rolling planners; true suppresses their empty-path GAP/SEARCH requests" />
+  <arg name="static_score_params_file" default="$(find-pkg-share stack_master)/config/static_score_params.yaml" description="Shared per-obstacle clearance candidates and score weights" />
+  <arg name="rolling_state_machine_params_file" default="$(find-pkg-share stack_master)/config/rolling_static_state_machine_params.yaml" description="State-machine overrides for immediate rolling-path adoption" />
+  <arg name="recovery_static_obstacle_priority" default="true" />
+  <arg name="static_avoidance_abort_on_empty" default="true" description="Drop an invalid cached path and continue on the state-machine fallback" />
+  <arg name="static_avoidance_downscale_factor" default="0.10" />
+  <arg name="static_hold_l1_params_file" default="$(find-pkg-share stack_master)/config/static_hold_l1_params.yaml" />
+  <arg name="accel_boost_enabled" default="false" description="Match static-score post-avoidance acceleration boost" />
+  <arg name="dynamic_static_avoidance_enabled" default="false" description="Opt in to predicted/inflated dynamic-obstacle avoidance; false preserves existing TRAILING behaviour" />
+  <arg name="dynamic_static_params_file" default="$(find-pkg-share stack_master)/config/dynamic_static_avoidance_params.yaml" description="Predicted/inflated dynamic-obstacle avoidance tuning YAML" />
+  <arg name="obstacle_size_clamp_params_file" default="$(find-pkg-share stack_master)/config/static_obstacle_size_clamp_params.yaml" description="Opt-in detector cluster-size clamp tuning YAML" />
+  <include file="$(find-pkg-share stack_master)/launch/race_static_rolling_replan.launch.xml">
+    <arg name="map" value="$(var map)" />
+    <arg name="sim" value="$(var sim)" />
+    <arg name="localization" value="$(var localization)" />
+    <arg name="virtual" value="$(var virtual)" />
+    <arg name="rviz" value="$(var rviz)" />
+    <arg name="keyboard_teleop" value="$(var keyboard_teleop)" />
+    <arg name="static_obstacles" value="$(var static_obstacles)" />
+    <arg name="static_obstacle_size" value="$(var static_obstacle_size)" />
+    <arg name="metrics" value="$(var metrics)" />
+    <arg name="metrics_out" value="$(var metrics_out)" />
+    <arg name="metrics_label" value="$(var metrics_label)" />
+    <arg name="min_speed" value="$(var min_speed)" />
+    <arg name="rolling_params_file" value="$(var rolling_params_file)" />
+    <arg name="rolling_static_score_fallback_on_empty" value="$(var rolling_static_score_fallback_on_empty)" />
+    <arg name="static_score_params_file" value="$(var static_score_params_file)" />
+    <arg name="rolling_state_machine_params_file" value="$(var rolling_state_machine_params_file)" />
+    <arg name="recovery_static_obstacle_priority" value="$(var recovery_static_obstacle_priority)" />
+    <arg name="static_avoidance_abort_on_empty" value="$(var static_avoidance_abort_on_empty)" />
+    <arg name="static_avoidance_downscale_factor" value="$(var static_avoidance_downscale_factor)" />
+    <arg name="static_hold_l1_params_file" value="$(var static_hold_l1_params_file)" />
+    <arg name="accel_boost_enabled" value="$(var accel_boost_enabled)" />
+    <arg name="dynamic_static_avoidance_enabled" value="$(var dynamic_static_avoidance_enabled)" />
+    <arg name="dynamic_static_params_file" value="$(var dynamic_static_params_file)" />
+    <arg name="obstacle_size_clamp_params_file" value="$(var obstacle_size_clamp_params_file)" />
+  </include>
+</launch>

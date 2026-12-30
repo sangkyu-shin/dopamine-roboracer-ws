@@ -1,0 +1,63 @@
+speed_sector_tuner:
+  ros__parameters:
+    save_params: false
+    global_limit: 2.0
+    smoothing_enabled: false
+    transition_distance_m: 4.0
+    n_sectors: 8
+    Sector0:
+      start: 0
+      end: 54
+      scaling: 1.0
+      only_FTG: false
+      no_FTG: false
+      score_candidate_clearances: 0.25,0.5,0.55
+    Sector1:
+      start: 55
+      end: 155
+      scaling: 1.1
+      only_FTG: false
+      no_FTG: false
+      score_candidate_clearances: 0.4,0.5,0.6
+    Sector2:
+      start: 156
+      end: 221
+      scaling: 1.0
+      only_FTG: false
+      no_FTG: false
+      score_candidate_clearances: 0.3,0.4,0.5
+    Sector3:
+      start: 222
+      end: 256
+      scaling: 0.85
+      only_FTG: false
+      no_FTG: false
+      score_candidate_clearances: 0.2,0.3,0.4
+    Sector4:
+      start: 257
+      end: 285
+      scaling: 0.85
+      only_FTG: false
+      no_FTG: false
+      score_candidate_clearances: 0.2,0.3,0.4,0.5
+    Sector5:
+      start: 286
+      end: 322
+      scaling: 0.75
+      only_FTG: false
+      no_FTG: false
+      score_candidate_clearances: 0.4,0.45,0.55
+    Sector6:
+      start: 323
+      end: 384
+      scaling: 0.8
+      only_FTG: false
+      no_FTG: false
+      score_candidate_clearances: 0.3,0.4,0.5,0.6
+    Sector7:
+      start: 385
+      end: 418
+      scaling: 0.8
+      only_FTG: false
+      no_FTG: false
+      score_candidate_clearances: 0.4,0.5,0.6

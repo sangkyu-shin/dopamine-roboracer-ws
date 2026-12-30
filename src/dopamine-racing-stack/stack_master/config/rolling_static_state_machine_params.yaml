@@ -1,0 +1,99 @@
+# State-machine overrides used only by race_static_rolling_replan.launch.xml.
+# The rolling planner republishes a repaired path at 20 Hz, so the state
+# machine must replace its accepted static path immediately instead of holding
+# the previous avoidance/rejoin path for the normal 4-second hysteresis.
+state_machine:
+  ros__parameters:
+    static_avoidance_planner.hyst_timer_sec: 0.0
+    # The velocity replanner can keep a long, low-curvature avoidance path fast.
+    # Cap only the forced rolling-static path; standard race behavior stays unchanged.
+    force_static_max_speed_mps: 0
+    ftg_active: false
+    ftg_timer_sec: 0.5
+    ftg_speed_mps: 1.0
+    # Independent of legacy FTG: only a fresh explicit failure request from the
+    # rolling planner can enter RACING_GAP.
+    racing_gap_fallback_enabled: true
+    # Once a valid rolling spline is published/accepted, keep following it
+    # instead of allowing a later asynchronous empty/GAP request to switch
+    # controllers mid-path. It is released at path end or on collision failure.
+    rolling_path_priority_over_gap: true
+    rolling_empty_path_search_enabled: true
+    rolling_gap_request_timeout_sec: 0.20
+
+    # These are dormant while rolling_static_score_fallback_on_empty=true,
+    # because the rolling planner does not request RACING_GAP in that mode.
+    # When the launch argument is false and every rolling candidate is rejected,
+    # keep GAP control until the vehicle has actually returned to the raceline.
+    racing_gap_latch_enabled: true
+    racing_gap_min_hold_sec: 1.0
+    # Once position/heading/free-path checks all pass, hand control back
+    # promptly instead of holding the slower GAP controller for 0.75 s.
+    racing_gap_release_clear_sec: 0.30
+    racing_gap_rejoin_distance_m: 0.30
+    racing_gap_rejoin_heading_deg: 25.0
+
+# Controller overrides used only by the rolling-static wrapper. The wildcard is
+# intentional: race.launch.xml emits its explicit controller values as wildcard
+# parameter files, so this late overlay must use the same scope to override them.
+/**:
+  ros__parameters:
+    ftg_profile: racing
+    # Preserve the original rolling-wrapper Racing GAP escape behaviour and
+    # speed. Only the post-obstacle raceline rejoin preference below is added.
+    # These values match controller.yaml explicitly so future GAP-only tuning
+    # cannot silently make this standard rolling wrapper slower or wider.
+    racing_ftg_front_fov_deg: 100.0
+    racing_ftg_max_speed: 3.0
+    racing_ftg_max_steer: 0.40
+    racing_ftg_track_width: 0.45
+    racing_ftg_bubble_m: 0.25
+    racing_ftg_min_gap_width_m: 0.35
+    racing_ftg_steer_ema: 0.0
+    racing_ftg_lookahead_base_m: 1.0
+    racing_ftg_lookahead_speed_gain: 0.5
+    racing_ftg_lookahead_min_m: 1.2
+    racing_ftg_lookahead_max_m: 3.0
+    racing_ftg_clearance_weight: 0.40
+    racing_ftg_forward_weight: 0.25
+    racing_ftg_width_weight: 0.20
+    racing_ftg_continuity_weight: 0.15
+    racing_ftg_gap_center_weight: 0.0
+    # These affect only the confirmed post-obstacle rejoin phase because both
+    # pre-escape and wall-follow goal scales above are zero.
+    # GAP performs only the original scan-based escape. Raceline return is now
+    # handled by the collision-checked rolling return spline.
+    racing_ftg_goal_weight: 0.0
+    racing_ftg_goal_lookahead_m: 2.5
+    racing_ftg_goal_lookahead_min_m: 1.5
+    racing_ftg_goal_lookahead_max_m: 4.0
+    racing_ftg_goal_enable_lateral_m: 0.30
+    # Do not alter the historical FTG choice before/during obstacle escape.
+    # Full raceline preference is enabled only by the confirmed rejoin phase.
+    racing_ftg_pre_escape_goal_scale: 0.0
+    racing_ftg_obstacle_pass_margin_m: 0.05
+    racing_ftg_rejoin_visibility_margin_m: 0.35
+    racing_ftg_rejoin_visible_cycles: 2
+    # Once the obstacle is behind the car, strongly prefer the free ray closest
+    # to the raceline even if the full-width LOS test is still conservative.
+    # Occupied rays remain unavailable to FTG.
+    racing_ftg_occluded_goal_scale: 1.0
+    racing_ftg_wall_distance_m: 0.90
+    racing_ftg_wall_follow_gain: 0.90
+    racing_ftg_wall_follow_max_angle_deg: 40.0
+    racing_ftg_wall_follow_radial_max_deg: 35.0
+    # Keep the pre-existing scan-only FTG choice during obstacle escape. The
+    # goal weight becomes effective only after LOS-based rejoin is confirmed.
+    racing_ftg_wall_follow_weight_scale: 0.0
+    # ROLLING_SEARCH uses normal raceline steering with a LiDAR-scaled crawl.
+    rolling_search_max_speed: 1.5
+    rolling_search_slow_distance_m: 1.5
+    rolling_search_stop_distance_m: 0.55
+    rolling_search_front_fov_deg: 30.0
+    rolling_search_scan_timeout_sec: 0.25
+    rolling_search_max_lateral_m: 0.45
+    racing_ftg_escape_obstacle_distance_m: 5.0
+    accel_boost_gain: 0.8
+    accel_boost_max_extra_speed: 1.5
+    accel_boost_curvature_max: 0.25
+    accel_boost_steer_max: 0.30

@@ -1,0 +1,1787 @@
+#!/usr/bin/env python3
+"""
+DOPAMINE racing state machine - ROS2 (Jazzy / rclpy) port.
+
+Ported from the ROS1 (catkin/rospy) `state_machine` package. This is the racing
+"brain": it subscribes to perception / planning / localization topics, computes a
+set of boolean conditions, runs the state-transition graph and publishes the chosen
+driving behaviour (local waypoints + BehaviorStrategy).
+
+The full DOPAMINE feature set is preserved (RECOVERY / START / multi-planner
+sustainability / prediction-aware free checks / velocity replanning / BehaviorStrategy
+trailing & overtaking targets). The race_stack ROS2 template was used only for the
+ament/rclpy structural idioms.
+"""
+import os
+import time
+import json
+import configparser
+
+import numpy as np
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile
+
+import transforms3d
+from ament_index_python.packages import get_package_share_directory
+
+from scipy.interpolate import InterpolatedUnivariateSpline as Spline
+
+from std_msgs.msg import String, Float32, Float32MultiArray, Bool
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import Odometry
+from visualization_msgs.msg import Marker, MarkerArray
+from f110_msgs.msg import (
+    ObstacleArray,
+    OTWpntArray,
+    WpntArray,
+    BehaviorStrategy,
+    PredictionArray,
+)
+
+import trajectory_planning_helpers as tph
+
+from vel_planner.vel_planner import calc_vel_profile
+from state_machine.states_types import StateType
+from state_machine import states
+from state_machine import state_transitions
+from state_machine.state_machine_params import StateMachineParams
+
+try:
+    # if we are in the car, vesc msgs are built and we read them
+    from vesc_msgs.msg import VescStateStamped
+except Exception:
+    pass
+
+
+class WaypointData:
+    """Holds the latest waypoints of a given planner together with its (dynamic)
+    parameters. In ROS1 these parameters were served by a per-planner
+    `dynamic_reconfigure` server (dyn_planner_tuner.cfg). In ROS2 they are declared on
+    the state-machine node as nested parameters `<planner_name>.<param>` (loaded from
+    the planner yaml in this package's config/planners directory).
+    """
+
+    def __init__(self, node: "StateMachine", planner_name: str, is_closed: bool):
+        self.node = node
+        self.name = planner_name
+        self.list = []
+        self.array = None
+        self.stamp = None
+        self.is_init = False
+        self.is_gb_track_wpnts = False
+        self.is_ot_wpnts = False
+        self.closest_target = None
+        self.closest_gap = None
+        self.is_closed = is_closed
+        self.vel_planner_safety_factor = 1.0
+        # Sec this cache was last selected as local_wpnts_src (None until first use).
+        self.last_used_sec = None
+        self.update_param()
+
+    def update_param(self):
+        get = self.node.get_planner_param
+        self.min_horizon = get(self.name, "min_horizon")
+        self.max_horizon = get(self.name, "max_horizon")
+        self.lateral_width_m = get(self.name, "lateral_width_m")
+        self.free_scaling_reference_distance_m = get(self.name, "free_scaling_reference_distance_m")
+        self.latest_threshold = get(self.name, "latest_threshold")
+        self.on_spline_front_horizon_thres_m = get(self.name, "on_spline_front_horizon_thres_m")
+        self.on_spline_min_dist_thres_m = get(self.name, "on_spline_min_dist_thres_m")
+        self.hyst_timer_sec = get(self.name, "hyst_timer_sec")
+        self.killing_timer_sec = get(self.name, "killing_timer_sec")
+
+    def initialize_traj(self, wpnt):
+        if len(wpnt.wpnts) != 0:
+            self.stamp = wpnt.header.stamp
+            self.list = wpnt.wpnts
+            self.array = np.array([[w.x_m, w.y_m, w.s_m, w.d_m] for w in wpnt.wpnts])
+            self.is_init = True
+
+
+def time_to_float(stamp) -> float:
+    return stamp.sec + stamp.nanosec * 1e-9
+
+
+class StateMachine(Node):
+    """
+    This state machine subscribes to topics and calculates flags/conditions.
+    State transitions and state behaviors are described in `transitions.py` and `states.py`
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "state_machine",
+            allow_undeclared_parameters=True,
+            automatically_declare_parameters_from_overrides=True,
+        )
+        self.name = "state_machine"
+
+        self.main_loop = None  # set later, referenced by params callback
+
+        # Load planner configs (planner_name -> {param: value}) before declaring params
+        self._planner_param_cache = {}
+        self._load_planner_configs()
+
+        # PARAMETER DECLARATION (replaces rospy.get_param + dyn_reconfigure)
+        self.params = StateMachineParams(self)
+        self.add_on_set_parameters_callback(self.params.parameters_callback)
+
+        # Convenience aliases (kept as attributes for parity with the ROS1 code which
+        # read these directly off `self`). They mirror self.params.* values.
+        self.rate_hz = self.params.rate_hz
+        self.n_loc_wpnts = self.params.n_loc_wpnts
+        self.timetrials_only = self.params.timetrials_only
+        self.racecar_version = self.params.racecar_version
+        self.ot_planner = self.params.ot_planner
+        self.track_length = self.params.track_length
+        self.volt_threshold = self.params.volt_threshold
+
+        self.local_wpnts = WpntArray()
+        self.waypoints_dist = 0.1  # [m]
+        self.measuring = self.params.measuring
+
+        # sectors: read the map yamls at startup, live-update from the sector tuner nodes
+        # (ROS1: /map_params + /ot_map_params and the dyn_sector_* servers)
+        self.map_name = self._get_str_param("map", "")
+        self.sectors_params = {}
+        self.ot_sectors_params = {}
+        self.only_ftg_zones = []
+        self.ftg_counter = 0
+
+        self.cur_s = 0.0
+        self.cur_d = 0.0
+        self.cur_vs = 0.0
+
+        # Velocity Planning - load racecar config from stack_master
+        self._load_vehicle_dynamics()
+
+        # overtaking variables
+        self.n_ot_sectors = 0
+        self.overtake_wpnts = None
+        self.overtake_zones = []
+        self.ot_begin_margin = 0.5
+        # read the map sector yamls, then build only_ftg_zones / overtake_zones
+        self._load_sector_yamls()
+        self._load_sector_params()
+        self.cur_volt = 11.69  # default value for sim
+        self.static_overtaking_mode = False
+
+        # waypoint variables
+        self.cur_id_ot = 1
+        self.max_speed = -1
+        self.max_s = 0
+        self.current_position = None
+        self.gb_wpnts = None
+        self.recovery_wpnts = None
+        self.gb_max_idx = None
+        self.wpnt_dist = self.waypoints_dist
+        self.num_glb_wpnts = 0
+        self.num_ot_points = 0
+        self.previous_index = 0
+
+        # dynamic-parameter-backed attributes (aliases onto params)
+        self.gb_ego_width_m = self.params.gb_ego_width_m
+        self.lateral_width_gb_m = self.params.lateral_width_gb_m
+        self.gb_horizon_m = self.params.gb_horizon_m
+        self.interest_horizon_m = self.params.interest_horizon_m
+
+        self.last_recovery_update_time = None
+        self.cur_gb_wpnts = WaypointData(self, "global_tracking", True)
+        self.cur_recovery_wpnts = WaypointData(self, "recovery_planner", False)
+        self.cur_avoidance_wpnts = WaypointData(self, "dynamic_avoidance_planner", False)
+        self.cur_static_avoidance_wpnts = WaypointData(self, "static_avoidance_planner", False)
+        self.cur_start_wpnts = WaypointData(self, "start_planner", False)
+
+        self.cur_avoidance_wpnts.is_ot_wpnts = True
+        if self.params.dynamic_static_avoidance_enabled:
+            self.cur_avoidance_wpnts.killing_timer_sec = max(
+                0.0, self.params.dynamic_static_tracking_hold_sec)
+        self.cur_static_avoidance_wpnts.is_ot_wpnts = True
+        self.cur_gb_wpnts.is_gb_track_wpnts = True
+        self.cur_recovery_wpnts.vel_planner_safety_factor = 0.5
+
+        self.gb_closest_target = None
+        self.gb_closest_gap = None
+        self.recovery_closest_target = None
+        self.recovery_closest_gap = None
+        self.ot_closest_target = None
+        self.ot_closest_gap = None
+
+        self.behavior_strategy = BehaviorStrategy()
+
+        # mincurv spline
+        self.mincurv_spline_x = None
+        self.mincurv_spline_y = None
+        # ot spline
+        self.ot_spline_x = None
+        self.ot_spline_y = None
+        self.ot_spline_d = None
+        self.recompute_ot_spline = True
+        # live sector retune from the sector tuner nodes (after recompute_ot_spline exists)
+        self._setup_sector_live_update()
+
+        # obstacle avoidance variables
+        self.obstacles = []
+        self.obstacles_in_interest = []
+        self.cur_obstacles_in_interest = []
+        self.obstacles_perception = []
+        self.obstacles_prediction_id = None
+        self.obstacles_prediction = []
+        self.ego_prediction = []
+        self.obstacle_was_here = True
+        self.side_by_side_threshold = 0.6
+        self.merger = None
+        self.force_trailing = False
+        self.use_force_trailing = not self.params.use_force_trailing
+
+        # spliner variables
+        self.splini_ttl = self.params.splini_ttl
+        self.splini_ttl_counter = int(self.splini_ttl * self.rate_hz)
+        self.avoidance_wpnts = None
+        self.static_avoidance_wpnts = None
+        self.start_wpnts = None
+        self.start_wpnts_array = None
+        self.last_valid_avoidance_wpnts = None
+        self.last_valid_avoidance_array = None
+        self.last_valid_static_avoidance_wpnts = None
+
+        self.overtaking_horizon_m = self.params.overtaking_horizon_m
+        self.static_overtake_max_speed_mps = self.params.static_overtake_max_speed_mps
+        self.force_static_avoidance_path = self.params.force_static_avoidance_path
+        self.force_static_min_speed_mps = self.params.force_static_min_speed_mps
+        self.force_static_max_speed_mps = self.params.force_static_max_speed_mps
+        self.static_avoidance_abort_on_empty = self.params.static_avoidance_abort_on_empty
+        self.dynamic_static_avoidance_enabled = self.params.dynamic_static_avoidance_enabled
+        self.dynamic_static_trigger_distance_m = self.params.dynamic_static_trigger_distance_m
+        self.dynamic_static_acceleration_mps2 = self.params.dynamic_static_acceleration_mps2
+        self.dynamic_static_speed_cap_mps = self.params.dynamic_static_speed_cap_mps
+        self.lateral_width_ot_m = self.params.lateral_width_ot_m
+        self.splini_hyst_timer_sec = self.params.splini_hyst_timer_sec
+        self.emergency_break_horizon = self.params.emergency_break_horizon
+        self.emergency_break_d = 0.12  # [m]
+
+        # Graph based variables
+        self.graph_based_wpts = None
+        self.gb_wpnts_arr = None
+        # Frenet variables
+        self.frenet_wpnts = WpntArray()
+
+        # FTG params
+        self.ftg_speed_mps = self.params.ftg_speed_mps
+        self.ftg_timer_sec = self.params.ftg_timer_sec
+        self.ftg_disabled = not self.params.ftg_active
+        self.racing_gap_fallback_enabled = self.params.racing_gap_fallback_enabled
+        self.rolling_path_priority_over_gap = self.params.rolling_path_priority_over_gap
+        self.rolling_empty_path_search_enabled = self.params.rolling_empty_path_search_enabled
+        self.rolling_empty_path_raceline_enabled = self.params.rolling_empty_path_raceline_enabled
+        self.rolling_gap_request_timeout_sec = self.params.rolling_gap_request_timeout_sec
+        self.racing_gap_latch_enabled = self.params.racing_gap_latch_enabled
+        self.racing_gap_min_hold_sec = self.params.racing_gap_min_hold_sec
+        self.racing_gap_release_clear_sec = self.params.racing_gap_release_clear_sec
+        self.racing_gap_rejoin_distance_m = self.params.racing_gap_rejoin_distance_m
+        self.racing_gap_rejoin_heading_deg = self.params.racing_gap_rejoin_heading_deg
+        self.rolling_gap_requested = False
+        self.rolling_gap_request_stamp = float("-inf")
+        self.rolling_gap_rejoin_active = False
+        self.rolling_gap_rejoin_stamp = float("-inf")
+        self.rolling_path_search_requested = False
+        self.rolling_path_search_stamp = float("-inf")
+        self.racing_gap_latch_active = False
+        self.racing_gap_latch_entered_sec = float("-inf")
+        self.racing_gap_rejoin_clear_since = float("-inf")
+
+        # Force GBTRACK state
+        self.force_gbtrack_state = self.params.force_GBTRACK
+
+        self.overtaking_ttl_sec = self.params.overtaking_ttl_sec
+        self.overtaking_ttl_count = 0
+        self.overtaking_ttl_count_threshold = int(self.overtaking_ttl_sec * self.rate_hz)
+
+        self.save_start_traj = False
+        self.cur_start_wpnts_candidate = OTWpntArray()
+        self.need_start_traj = False
+        # visualization variables
+        self.first_visualization = True
+        self.x_viz = 0
+        self.y_viz = 0
+
+        # STATES
+        self.cur_state = StateType.GB_TRACK
+        self.local_wpnts_src = StateType.GB_TRACK
+        self.static_avoid = False
+        self.fail_trailing = False
+
+        self.states = {
+            StateType.GB_TRACK: states.GlobalTracking,
+            StateType.OVERTAKE: states.Overtaking,
+            StateType.FTGONLY: states.FTGOnly,
+            StateType.RACING_GAP: states.RacingGap,
+            StateType.ROLLING_SEARCH: states.GlobalTracking,
+            StateType.RECOVERY: states.RECOVERY,
+            StateType.START: states.START,
+        }
+        self.state_transitions = {
+            StateType.GB_TRACK: state_transitions.GlobalTrackingTransition,
+            StateType.RECOVERY: state_transitions.RecoveryTransition,
+            StateType.TRAILING: state_transitions.TrailingTransition,
+            StateType.ATTACK: state_transitions.TrailingTransition,
+            StateType.OVERTAKE: state_transitions.OvertakingTransition,
+            StateType.FTGONLY: state_transitions.FTGOnlyTransition,
+            StateType.START: state_transitions.StartTransition,
+            StateType.ROLLING_SEARCH: state_transitions.GlobalTrackingTransition,
+        }
+
+        self.opponent = ObstacleArray()
+
+        qos = QoSProfile(depth=10)
+
+        # SUBSCRIPTIONS
+        self.create_subscription(Odometry, "/car_state/odom", self.odom_cb, qos)
+        self._wait_for_attr("current_position", "/car_state/odom")
+
+        self.create_subscription(WpntArray, "/global_waypoints_scaled", self.glb_wpnts_cb, qos)
+        self.create_subscription(WpntArray, "/planner/recovery/wpnts", self.recovery_wpnts_cb, qos)
+        self.create_subscription(WpntArray, "/global_waypoints/overtaking", self.overtake_cb, qos)
+        self._wait_for_attr("gb_wpnts", "/global_waypoints_scaled")
+        self._wait_for_attr("overtake_wpnts", "/global_waypoints/overtaking")
+
+        self.create_subscription(Odometry, "/car_state/odom_frenet", self.frenet_pose_cb, qos)
+        self.create_subscription(WpntArray, "/global_waypoints", self.glb_wpnts_og_cb, qos)
+
+        self.create_subscription(ObstacleArray, "/tracking/obstacles", self.obstacle_perception_cb, qos)
+        self.create_subscription(
+            Bool, "/planner/avoidance/rolling_gap_fallback_required",
+            self.rolling_gap_fallback_cb, qos
+        )
+        self.create_subscription(
+            Bool, "/planner/avoidance/rolling_gap_rejoin_active",
+            self.rolling_gap_rejoin_cb, qos
+        )
+        self.create_subscription(
+            Bool, "/planner/avoidance/rolling_path_search_required",
+            self.rolling_path_search_cb, qos
+        )
+        self.create_subscription(
+            PredictionArray, "/opponent_prediction/obstacles_pred", self.obstacle_prediction_cb, qos
+        )
+        self.create_subscription(PredictionArray, "/mpc_controller/ego_prediction", self.ego_prediction_cb, qos)
+
+        if self.ot_planner == "spliner" or self.ot_planner == "predictive_spliner":
+            self.create_subscription(OTWpntArray, "/planner/avoidance/otwpnts", self.avoidance_cb, qos)
+            if self.ot_planner == "predictive_spliner":
+                self.create_subscription(
+                    OTWpntArray, "/planner/avoidance/static_otwpnts", self.static_avoidance_cb, qos
+                )
+        if self.ot_planner == "predictive_spliner":
+            self.create_subscription(Float32MultiArray, "/planner/avoidance/merger", self.merger_cb, qos)
+            self.create_subscription(Bool, "collision_prediction/force_trailing", self.force_trailing_cb, qos)
+            self.create_subscription(Bool, "planner/avoidance/fail_trailing", self.fail_trailing_cb, qos)
+
+        if not self.params.sim:
+            self.create_subscription(VescStateStamped, "/vesc/sensors/core", self.vesc_state_cb, qos)
+
+        self.create_subscription(OTWpntArray, "/planner/start_wpnts", self.start_wpnts_cb, qos)
+        self.create_subscription(Bool, "/save_start_traj", self.save_start_traj_cb, qos)
+
+        # PUBLICATIONS
+        self.behavior_strategy_pub = self.create_publisher(BehaviorStrategy, "behavior_strategy", 1)
+        self.trailing_marker_pub = self.create_publisher(Marker, "/state_machine/trailing_target", 10)
+        self.overtaking_marker_pub = self.create_publisher(Marker, "/state_machine/overtaking_target", 10)
+        self.loc_wpnt_pub = self.create_publisher(WpntArray, "local_waypoints", 1)
+        self.vis_loc_wpnt_pub = self.create_publisher(MarkerArray, "local_waypoints/markers", 10)
+        self.state_pub = self.create_publisher(String, "state_machine", 1)
+        self.static_avoidance_active_pub = self.create_publisher(
+            Bool, "/state_machine/static_avoidance_active", 1)
+        self.state_mrk = self.create_publisher(Marker, "/state_marker", 10)
+        self.emergency_pub = self.create_publisher(Marker, "/emergency_marker", 5)
+        self.ot_section_check_pub = self.create_publisher(Bool, "/ot_section_check", 1)
+        # ROS1 published this from dynamic_statemachine_server when the save_start_traj
+        # rqt button was pressed; re-homed here as a momentary param (see loop()).
+        self.save_start_traj_pub = self.create_publisher(Bool, "/save_start_traj", 1)
+        self._save_start_traj_requested = False
+        self._save_params_requested = False
+        if self.measuring:
+            self.latency_pub = self.create_publisher(Float32, "/state_machine/latency", 10)
+
+        # MAIN LOOP at fixed rate
+        self.main_loop = self.create_timer(1.0 / self.rate_hz, self.loop)
+
+    # ---------------------------------------------------------------------- #
+    # SETUP HELPERS                                                           #
+    # ---------------------------------------------------------------------- #
+    def _wait_for_attr(self, attr, topic):
+        """rclpy equivalent of rospy.wait_for_message."""
+        while rclpy.ok() and getattr(self, attr, None) is None:
+            self.get_logger().info(f"Waiting for message on {topic}", throttle_duration_sec=1.0)
+            rclpy.spin_once(self, timeout_sec=0.1)
+
+    def _load_planner_configs(self):
+        """Load the per-planner yaml files shipped in this package's config/planners dir
+        and declare them as nested ROS2 parameters (<planner>.<key>)."""
+        import yaml
+
+        try:
+            share = get_package_share_directory("state_machine")
+        except Exception:
+            share = None
+
+        planner_names = [
+            "global_tracking",
+            "recovery_planner",
+            "dynamic_avoidance_planner",
+            "static_avoidance_planner",
+            "start_planner",
+        ]
+        for pname in planner_names:
+            data = {}
+            if share is not None:
+                cfg = os.path.join(share, "config", "planners", pname + ".yaml")
+                if os.path.exists(cfg):
+                    with open(cfg, "r") as f:
+                        data = yaml.safe_load(f) or {}
+            self._planner_param_cache[pname] = data
+            for key, val in data.items():
+                pname_param = f"{pname}.{key}"
+                try:
+                    self.declare_parameter(pname_param, val)
+                except Exception:
+                    pass
+
+    def _get_str_param(self, name, default=""):
+        try:
+            if not self.has_parameter(name):
+                self.declare_parameter(name, default)
+            v = self.get_parameter(name).value
+            return v if v is not None else default
+        except Exception:
+            return default
+
+    def _load_sector_yamls(self):
+        # read the map sector yamls into sectors_params / ot_sectors_params (ROS1 /map_params, /ot_map_params)
+        import yaml
+        try:
+            maps_dir = os.path.join(get_package_share_directory("stack_master"), "maps", self.map_name)
+        except Exception:
+            self.get_logger().warn(f"[{self.name}] could not locate stack_master maps dir; no sectors loaded")
+            return
+        sp = os.path.join(maps_dir, "speed_scaling.yaml")
+        if os.path.exists(sp):
+            with open(sp, "r") as f:
+                d = yaml.safe_load(f) or {}
+            self.sectors_params = (d.get("speed_sector_tuner", {}) or {}).get("ros__parameters", {}) or {}
+        else:
+            self.get_logger().warn(f"[{self.name}] {sp} not found; no FTG-only zones")
+        op = os.path.join(maps_dir, "ot_sectors.yaml")
+        if os.path.exists(op):
+            with open(op, "r") as f:
+                d = yaml.safe_load(f) or {}
+            self.ot_sectors_params = (d.get("ot_sector_tuner", {}) or {}).get("ros__parameters", {}) or {}
+            self.ot_begin_margin = float(self.ot_sectors_params.get("ot_sector_begin", self.ot_begin_margin))
+        else:
+            self.get_logger().warn(f"[{self.name}] {op} not found; no overtake zones")
+
+    def _load_sector_params(self):
+        # build zones from the sector dicts (ROS1 sector_dyn_param_cb / ot_dyn_param_cb)
+        self.only_ftg_zones = []
+        self.n_sectors = int(self.sectors_params.get("n_sectors", 0))
+        for i in range(self.n_sectors):
+            sec = self.sectors_params.get(f"Sector{i}", {}) or {}
+            if sec.get("only_FTG", False):
+                # end+1 == next sector's start: close the 1-index gap so adjacent FTG
+                # sectors don't briefly drop to GB_TRACK (ROS1 used [start, end]).
+                self.only_ftg_zones.append([sec.get("start", 0), sec.get("end", 0) + 1])
+
+        self.overtake_zones = []
+        self.n_ot_sectors = int(self.ot_sectors_params.get("n_sectors", 0))
+        for i in range(self.n_ot_sectors):
+            sec = self.ot_sectors_params.get(f"Overtaking_sector{i}", {}) or {}
+            if sec.get("ot_flag", False):
+                self.overtake_zones.append([sec.get("start", 0), sec.get("end", 0) + 1])
+
+    def _setup_sector_live_update(self):
+        # ROS2 replacement of ROS1 /dyn_sector_speed & /dyn_sector_overtake subscriptions
+        from rclpy.parameter_event_handler import ParameterEventHandler
+        self._sector_evt_handler = ParameterEventHandler(self)
+        self._sector_evt_cb_handle = self._sector_evt_handler.add_parameter_event_callback(
+            self._sector_param_event_cb)
+
+    @staticmethod
+    def _param_msg_value(p):
+        # rcl_interfaces/Parameter -> python value (bool/int/double only needed here)
+        t = p.value.type
+        if t == 1:
+            return p.value.bool_value
+        if t == 2:
+            return p.value.integer_value
+        if t == 3:
+            return p.value.double_value
+        return None
+
+    def _sector_param_event_cb(self, event):
+        node = event.node.lstrip("/")
+        if node == "speed_sector_tuner":
+            for p in list(event.new_parameters) + list(event.changed_parameters):
+                if p.name.startswith("Sector") and p.name.endswith(".only_FTG"):
+                    key = p.name.split(".")[0]
+                    self.sectors_params.setdefault(key, {})["only_FTG"] = bool(self._param_msg_value(p))
+            self._load_sector_params()
+        elif node == "ot_sector_tuner":
+            for p in list(event.new_parameters) + list(event.changed_parameters):
+                if p.name.startswith("Overtaking_sector") and p.name.endswith(".ot_flag"):
+                    key = p.name.split(".")[0]
+                    self.ot_sectors_params.setdefault(key, {})["ot_flag"] = bool(self._param_msg_value(p))
+                elif p.name == "ot_sector_begin":
+                    self.ot_begin_margin = float(self._param_msg_value(p))
+                    self.recompute_ot_spline = True
+            self._load_sector_params()
+
+    def get_planner_param(self, planner_name, key):
+        """Read a planner parameter; falls back to cached yaml value."""
+        full = f"{planner_name}.{key}"
+        if self.has_parameter(full):
+            return self.get_parameter(full).value
+        return self._planner_param_cache.get(planner_name, {}).get(key)
+
+    def _load_vehicle_dynamics(self):
+        """Load veh params + ggv / ax_max machine info from stack_master config."""
+        self.pars = {}
+        try:
+            stack_master_path = get_package_share_directory("stack_master")
+        except Exception:
+            stack_master_path = None
+
+        parser = configparser.ConfigParser()
+        ini_ok = False
+        if stack_master_path is not None:
+            ini_path = os.path.join(
+                stack_master_path, "config", self.params.racecar_version, "racecar_f110.ini"
+            )
+            ini_ok = bool(parser.read(ini_path))
+
+        if not ini_ok:
+            # Sim / missing config fallback: provide sane defaults so the node still runs.
+            self.get_logger().warn(
+                "racecar_f110.ini not found; using default vehicle params (velocity replanning degraded)"
+            )
+            self.pars["veh_params"] = {
+                "v_max": 7.0, "length": 0.535, "width": 0.3,
+                "mass": 3.5, "dragcoeff": 0.0136, "g": 9.81,
+            }
+            self.pars["vel_calc_opts"] = {"dyn_model_exp": 1.0, "vel_profile_conv_filt_window": None}
+            self.ggv = None
+            self.ax_max_machines = None
+            self.b_ax_max_machines = None
+            return
+
+        self.pars["veh_params"] = json.loads(parser.get("GENERAL_OPTIONS", "veh_params"))
+        self.pars["vel_calc_opts"] = json.loads(parser.get("GENERAL_OPTIONS", "vel_calc_opts"))
+        vdyn = os.path.join(stack_master_path, "config", self.params.racecar_version, "veh_dyn_info")
+        ggv_path = os.path.join(vdyn, "ggv.csv")
+        ax_max_path = os.path.join(vdyn, "ax_max_machines.csv")
+        b_ax_max_path = os.path.join(vdyn, "b_ax_max_machines.csv")
+        self.ggv, self.ax_max_machines = tph.import_veh_dyn_info.import_veh_dyn_info(
+            ggv_import_path=ggv_path, ax_max_machines_import_path=ax_max_path
+        )
+        _, self.b_ax_max_machines = tph.import_veh_dyn_info.import_veh_dyn_info(
+            ggv_import_path=ggv_path, ax_max_machines_import_path=b_ax_max_path
+        )
+
+    def now_sec(self) -> float:
+        return time_to_float(self.get_clock().now().to_msg())
+
+    #############
+    # CALLBACKS #
+    #############
+    def save_start_traj_cb(self, msg):
+        if len(self.cur_start_wpnts_candidate.wpnts) != 0:
+            self.update_velocity(self.cur_start_wpnts_candidate, self.cur_start_wpnts.vel_planner_safety_factor)
+            self.cur_start_wpnts.initialize_traj(self.cur_start_wpnts_candidate)
+            self.cur_state = StateType.START
+
+    def vesc_state_cb(self, data):
+        self.cur_volt = data.state.voltage_input
+
+    def frenet_planner_cb(self, data: WpntArray):
+        self.frenet_wpnts = data
+
+    def recovery_wpnts_cb(self, data: WpntArray):
+        if len(data.wpnts) != 0:
+            self.update_velocity(data, self.cur_recovery_wpnts.vel_planner_safety_factor)
+        self.recovery_wpnts = data
+
+    def avoidance_cb(self, data: OTWpntArray):
+        if len(data.wpnts) != 0:
+            self.update_velocity(data, self.cur_avoidance_wpnts.vel_planner_safety_factor)
+            if self.dynamic_static_avoidance_enabled and self.dynamic_static_speed_cap_mps > 0.0:
+                for wpnt in data.wpnts:
+                    wpnt.vx_mps = min(wpnt.vx_mps, self.dynamic_static_speed_cap_mps)
+            if self.dynamic_static_avoidance_enabled:
+                self._limit_dynamic_avoidance_acceleration(data)
+        self.avoidance_wpnts = data
+
+    def _limit_dynamic_avoidance_acceleration(self, data: OTWpntArray):
+        """Limit positive path acceleration without weakening required braking."""
+        acceleration = max(0.0, float(self.dynamic_static_acceleration_mps2))
+        previous_speed = max(0.0, float(self.cur_vs))
+        previous_wpnt = None
+        for wpnt in data.wpnts:
+            segment_length = 0.0 if previous_wpnt is None else float(np.hypot(
+                wpnt.x_m - previous_wpnt.x_m,
+                wpnt.y_m - previous_wpnt.y_m,
+            ))
+            acceleration_limit = np.sqrt(
+                max(0.0, previous_speed ** 2 + 2.0 * acceleration * segment_length)
+            )
+            target_speed = min(float(wpnt.vx_mps), float(acceleration_limit))
+            if segment_length > 1e-6:
+                wpnt.ax_mps2 = (
+                    target_speed ** 2 - previous_speed ** 2
+                ) / (2.0 * segment_length)
+            wpnt.vx_mps = target_speed
+            previous_speed = target_speed
+            previous_wpnt = wpnt
+
+    def static_avoidance_cb(self, data: OTWpntArray):
+        if len(data.wpnts) != 0:
+            self.update_velocity(data, self.cur_static_avoidance_wpnts.vel_planner_safety_factor)
+            if self.force_static_avoidance_path and self.force_static_min_speed_mps > 0.0:
+                for wpnt in data.wpnts:
+                    wpnt.vx_mps = max(wpnt.vx_mps, self.force_static_min_speed_mps)
+            if self.force_static_avoidance_path and self.force_static_max_speed_mps > 0.0:
+                for wpnt in data.wpnts:
+                    wpnt.vx_mps = min(wpnt.vx_mps, self.force_static_max_speed_mps)
+        self.static_avoidance_wpnts = data
+
+    def start_wpnts_cb(self, data: OTWpntArray):
+        if len(data.wpnts) != 0:
+            self.cur_start_wpnts_candidate = data
+
+    def overtake_cb(self, data):
+        self.overtake_wpnts = data.wpnts
+        self.num_ot_points = len(self.overtake_wpnts)
+        if self.recompute_ot_spline and self.num_ot_points != 0:
+            self.ot_splinification()
+            self.recompute_ot_spline = False
+
+    def glb_wpnts_cb(self, data: WpntArray):
+        # last point's s == loop length (ROS1 read this from /global_republisher/track_length)
+        track_len = data.wpnts[-1].s_m
+        data.wpnts = data.wpnts[:-1]  # exclude last point (== first)
+        self.gb_wpnts = data
+        self.num_glb_wpnts = len(data.wpnts)
+        self.n_loc_wpnts = min(self.n_loc_wpnts, int(self.num_glb_wpnts / 2))
+        self.max_s = data.wpnts[-1].s_m
+        if track_len > 1.0:
+            self.track_length = track_len
+        self.wpnt_dist = data.wpnts[1].s_m - data.wpnts[0].s_m
+        self.gb_max_idx = data.wpnts[-1].id
+        if self.ot_planner == "graph_based":
+            self.gb_wpnts_arr = np.array([
+                [w.s_m, w.d_m, w.x_m, w.y_m, w.d_right, w.d_left, w.psi_rad,
+                 w.kappa_radpm, w.vx_mps, w.ax_mps2] for w in data.wpnts
+            ])
+
+    def glb_wpnts_og_cb(self, data):
+        if self.max_speed == -1:
+            self.max_speed = max([wpnt.vx_mps for wpnt in data.wpnts])
+
+    def graphbased_wpts_cb(self, data):
+        arr = np.asarray(data.data)
+        self.graph_based_wpts = arr.reshape(data.layout.dim[0].size, data.layout.dim[1].size)
+        self.graph_based_action = data.layout.dim[0].label
+
+    def obstacle_perception_cb(self, data):
+        if not self.timetrials_only:
+            self.obstacles_perception = data.obstacles[:]
+            self.obstacles = data.obstacles
+            obstacles_in_interest = []
+            for obs in data.obstacles:
+                center_gap = (obs.s_center - self.cur_s) % self.track_length
+                gap = max(0.0, center_gap - max(float(obs.size), 0.05) / 2.0)
+                if (
+                    self.dynamic_static_avoidance_enabled
+                    and not obs.is_static
+                    and gap > self.dynamic_static_trigger_distance_m
+                ):
+                    # Distant moving tracks must not enter TRAILING before the
+                    # opt-in rolling avoidance activation distance.
+                    continue
+                if gap < self.interest_horizon_m:
+                    obstacles_in_interest.append(obs)
+            self.obstacles_in_interest = obstacles_in_interest
+
+    def ego_prediction_cb(self, data):
+        self.ego_prediction = data.predictions if len(data.predictions) != 0 else []
+
+    def obstacle_prediction_cb(self, data):
+        if len(data.predictions) != 0:
+            self.obstacles_prediction_id = data.id
+            self.obstacles_prediction = data.predictions
+        else:
+            self.obstacles_prediction = []
+
+    def frenet_pose_cb(self, data: Odometry):
+        self.cur_s = data.pose.pose.position.x
+        self.cur_d = data.pose.pose.position.y
+        self.cur_vs = data.twist.twist.linear.x
+        if self.num_ot_points != 0:
+            self.cur_id_ot = int(self._find_nearest_ot_s())
+
+    def odom_cb(self, data):
+        x = data.pose.pose.position.x
+        y = data.pose.pose.position.y
+        q = data.pose.pose.orientation
+        # transforms3d uses [w, x, y, z]
+        _, _, theta = transforms3d.euler.quat2euler([q.w, q.x, q.y, q.z])
+        self.current_position = [x, y, theta]
+
+    def merger_cb(self, data):
+        self.merger = data.data
+
+    def force_trailing_cb(self, data):
+        self.force_trailing = data.data if self.use_force_trailing else False
+
+    def fail_trailing_cb(self, data):
+        self.fail_trailing = data.data
+
+    def rolling_gap_fallback_cb(self, data: Bool):
+        self.rolling_gap_requested = bool(data.data)
+        self.rolling_gap_request_stamp = self.now_sec()
+
+    def rolling_gap_rejoin_cb(self, data: Bool):
+        self.rolling_gap_rejoin_active = bool(data.data)
+        self.rolling_gap_rejoin_stamp = self.now_sec()
+
+    def rolling_path_search_cb(self, data: Bool):
+        self.rolling_path_search_requested = bool(data.data)
+        self.rolling_path_search_stamp = self.now_sec()
+
+    ######################################
+    # ATTRIBUTES/CONDITIONS CALCULATIONS #
+    ######################################
+    def _check_only_ftg_zone(self) -> bool:
+        ftg_only = False
+        if len(self.only_ftg_zones) != 0:
+            for sector in self.only_ftg_zones:
+                if sector[0] <= self.cur_s / self.waypoints_dist <= sector[1]:
+                    ftg_only = True
+                    break
+        return ftg_only
+
+    def _check_racing_gap_request(self) -> bool:
+        if not self.racing_gap_fallback_enabled or not self.rolling_gap_requested:
+            return False
+        if self.now_sec() - self.rolling_gap_request_stamp > self.rolling_gap_request_timeout_sec:
+            return False
+        # The opt-in rolling planner validates both a blocked raceline corridor
+        # and a vehicle-width alternative directly from lidar. Do not delay the
+        # request until the tracker has classified the object as static; that
+        # delay can span the entire stopping distance on a new lap.
+        return True
+
+    def _check_rolling_path_search_request(self) -> bool:
+        if not self.rolling_empty_path_search_enabled:
+            return False
+        if not self.rolling_path_search_requested:
+            return False
+        return (
+            self.now_sec() - self.rolling_path_search_stamp
+            <= self.rolling_gap_request_timeout_sec
+        )
+
+    def _check_empty_rolling_raceline(self) -> bool:
+        """Opt-in raceline tracking after an explicit empty rolling output.
+
+        This deliberately bypasses obstacle-based TRAILING, not path generation
+        or wall validation. A usable dynamic avoidance path still takes priority.
+        Do not treat a planner that has never published as an empty result.
+        """
+        if not self.rolling_empty_path_raceline_enabled:
+            return False
+        if not self.cur_gb_wpnts.is_init or not self.num_glb_wpnts:
+            return False
+        if self.static_avoidance_wpnts is None or self.static_avoidance_wpnts.wpnts:
+            return False
+        return not self._check_overtaking_mode()
+
+    def _check_racing_gap_rejoin_path(self) -> bool:
+        """Accept only a fresh planner-approved return spline from this GAP episode."""
+        if not self.rolling_gap_rejoin_active:
+            return False
+        if self.now_sec() - self.rolling_gap_rejoin_stamp > self.rolling_gap_request_timeout_sec:
+            return False
+        if (
+            self.racing_gap_latch_entered_sec > float("-inf")
+            and self.rolling_gap_rejoin_stamp < self.racing_gap_latch_entered_sec
+        ):
+            return False
+        if not self._check_latest_wpnts(
+            self.static_avoidance_wpnts, self.cur_static_avoidance_wpnts
+        ):
+            return False
+        if not self._check_free_frenet(self.cur_static_avoidance_wpnts):
+            return False
+        self.static_overtaking_mode = True
+        return True
+
+    def _check_rolling_path_priority(self) -> bool:
+        """Prefer a usable rolling path over a simultaneous/stale GAP request.
+
+        A fresh planner message wins immediately.  Once the state machine has
+        committed to a static rolling path, an empty planner update does not
+        hand control to GAP while the cached path is still ahead of the car and
+        remains collision-free.  This prevents asynchronous path/GAP topics
+        from changing controllers in the middle of a valid avoidance spline.
+        """
+        if not self.rolling_path_priority_over_gap:
+            return False
+
+        if self._check_latest_wpnts(
+            self.static_avoidance_wpnts, self.cur_static_avoidance_wpnts
+        ):
+            if self._check_free_frenet(self.cur_static_avoidance_wpnts):
+                self.static_overtaking_mode = True
+                return True
+            return False
+
+        committed = (
+            self.cur_state == StateType.OVERTAKE
+            and self.static_overtaking_mode
+            and self.cur_static_avoidance_wpnts.is_init
+            and self._check_on_spline(self.cur_static_avoidance_wpnts)
+        )
+        if committed and self._check_free_frenet(self.cur_static_avoidance_wpnts):
+            return True
+        return False
+
+    def _clear_racing_gap_latch(self):
+        self.racing_gap_latch_active = False
+        self.racing_gap_latch_entered_sec = float("-inf")
+        self.racing_gap_rejoin_clear_since = float("-inf")
+
+    def _check_racing_gap_rejoin_ready(self) -> bool:
+        """Allow a latched GAP escape to end only on a clear, aligned raceline."""
+        if self.current_position is None or not self.cur_gb_wpnts.is_init or not self.num_glb_wpnts:
+            return False
+        if abs(float(self.cur_d)) > float(self.racing_gap_rejoin_distance_m):
+            return False
+        index = int(self.cur_s / self.waypoints_dist + 0.5) % self.num_glb_wpnts
+        heading_error = self.current_position[2] - self.cur_gb_wpnts.list[index].psi_rad
+        heading_error = np.arctan2(np.sin(heading_error), np.cos(heading_error))
+        if abs(float(heading_error)) > np.deg2rad(float(self.racing_gap_rejoin_heading_deg)):
+            return False
+        return self._check_free_frenet(self.cur_gb_wpnts)
+
+    def _update_racing_gap_latch(self, request_active: bool) -> bool:
+        """Return whether GAP control must remain active for the opt-in wrapper."""
+        if not self.racing_gap_latch_enabled:
+            return request_active
+        now = self.now_sec()
+        if request_active:
+            if not self.racing_gap_latch_active:
+                self.racing_gap_latch_active = True
+                self.racing_gap_latch_entered_sec = now
+            self.racing_gap_rejoin_clear_since = float("-inf")
+            return True
+        if not self.racing_gap_latch_active:
+            return False
+        if now - self.racing_gap_latch_entered_sec < self.racing_gap_min_hold_sec:
+            return True
+        if not self._check_racing_gap_rejoin_ready():
+            self.racing_gap_rejoin_clear_since = float("-inf")
+            return True
+        if not np.isfinite(self.racing_gap_rejoin_clear_since):
+            self.racing_gap_rejoin_clear_since = now
+            return True
+        if now - self.racing_gap_rejoin_clear_since < self.racing_gap_release_clear_sec:
+            return True
+        self.racing_gap_latch_active = False
+        self.racing_gap_latch_entered_sec = float("-inf")
+        self.racing_gap_rejoin_clear_since = float("-inf")
+        return False
+
+    def _check_close_to_raceline(self, threshold_m=None) -> bool:
+        if threshold_m is None:
+            return np.abs(self.cur_d) < self.gb_ego_width_m
+        else:
+            return np.abs(self.cur_d) < threshold_m
+
+    def _check_close_to_raceline_heading(self, threshold_deg=None) -> bool:
+        cloest_wpnt_idx = int(self.cur_s / self.waypoints_dist) % self.num_glb_wpnts
+        cloest_wpnt_psi = self.cur_gb_wpnts.list[cloest_wpnt_idx].psi_rad
+        if threshold_deg is None:
+            return np.abs(self.current_position[2] - cloest_wpnt_psi) < np.deg2rad(20)
+        else:
+            return np.abs(self.cur_d) < np.deg2rad(threshold_deg)
+
+    def _check_ot_sector(self) -> bool:
+        # ROS1: no overtake zone matching cur_s -> not in an OT sector (return False).
+        # (An empty overtake_zones means overtaking is suppressed, as in ROS1.)
+        for sector in self.overtake_zones:
+            if sector[0] <= self.cur_s / self.waypoints_dist <= sector[1]:
+                self.ot_section_check_pub.publish(Bool(data=True))
+                return True
+        self.ot_section_check_pub.publish(Bool(data=False))
+        return False
+
+    def _check_getting_closer(self, threshold_m=3.0) -> bool:
+        if (
+            len(self.obstacles_in_interest) != 0
+            and self.cur_vs - self.obstacles_in_interest[0].vs > -0.5
+        ):
+            return True
+        else:
+            return False
+
+    def _check_enemy_in_front(self) -> bool:
+        horizon = self.gb_horizon_m
+        for obs in self.obstacles:
+            gap = (obs.s_start - self.cur_s) % self.track_length
+            if gap < horizon:
+                return True
+        return False
+
+    def _check_latest_wpnts(self, src_wpnts, wpnts_data: WaypointData):
+        if src_wpnts is None or len(src_wpnts.wpnts) == 0:
+            return False
+        elif (self.now_sec() - time_to_float(src_wpnts.header.stamp)) > wpnts_data.latest_threshold:
+            return False
+        else:
+            wpnts_data.initialize_traj(src_wpnts)
+            return bool(self._check_on_spline(wpnts_data))
+
+    def _check_ftg(self) -> bool:
+        threshold = self.ftg_timer_sec * self.rate_hz
+        if self.ftg_disabled:
+            return False
+        else:
+            if (self.cur_state == StateType.TRAILING or self.cur_state == StateType.ATTACK) and \
+                    self.cur_vs < self.ftg_speed_mps:
+                self.ftg_counter += 1
+                self.get_logger().warn(
+                    f"[{self.name}] FTG counter: {self.ftg_counter}/{threshold}",
+                    throttle_duration_sec=0.5,
+                )
+            else:
+                self.ftg_counter = 0
+            return self.ftg_counter > threshold
+
+    def _check_on_spline(self, wpnt_data) -> bool:
+        if wpnt_data.is_init:
+            gap = (wpnt_data.list[-1].s_m - self.cur_s) % self.track_length
+            min_dist = np.min(np.linalg.norm(wpnt_data.array[:, 0:2] - self.current_position[:2], axis=1))
+            if gap > wpnt_data.on_spline_front_horizon_thres_m and min_dist < wpnt_data.on_spline_min_dist_thres_m:
+                return True
+        return False
+
+    def _check_free_frenet(self, wpnts_data) -> bool:
+        is_free = True
+        closest_obs = None
+        min_gap = 2.0
+        max_horizon = wpnts_data.max_horizon
+        is_gb_track_wpnts = wpnts_data.is_gb_track_wpnts
+        is_ot_wpnts = wpnts_data.is_ot_wpnts
+        free_scaling_reference_distance_m = wpnts_data.free_scaling_reference_distance_m
+        lateral_width_m = wpnts_data.lateral_width_m
+
+        obstacles = self.cur_obstacles_in_interest
+        obstacle_predictions = self.obstacles_prediction
+
+        if wpnts_data.is_init:
+            max_gap = (wpnts_data.array[-1, 2] - self.cur_s) % self.max_s
+            for obs in obstacles:
+                obs_s = obs.s_center
+                gap = (obs_s - self.cur_s) % self.max_s
+                relative_vs = self.cur_vs - obs.vs
+                clip_vs = max(relative_vs, 0.5)
+                ttc = (gap - self.pars["veh_params"]["length"]) / clip_vs
+                tt0 = (gap + 0.3 * self.pars["veh_params"]["length"]) / clip_vs
+
+                if obs.is_static:
+                    if not wpnts_data.is_closed and gap > max_gap:
+                        is_free = False
+                        if closest_obs is None or min_gap > gap:
+                            closest_obs = obs
+                            min_gap = gap
+                    elif gap < max_horizon:
+                        obs_d = obs.d_center
+                        ot_d = 0
+                        if not is_gb_track_wpnts:
+                            avoid_wpnt_idx = np.argmin(abs(wpnts_data.array[:, 2] - obs_s))
+                            ot_d = wpnts_data.list[avoid_wpnt_idx].d_m
+                        min_dist = abs(ot_d - obs_d)
+                        free_dist = min_dist - obs.size / 2 - self.gb_ego_width_m / 2
+                        scaling_factor = np.clip(gap / free_scaling_reference_distance_m, 0.0, 1.0)
+                        if free_dist < lateral_width_m * scaling_factor:
+                            is_free = False
+                            self.get_logger().info(
+                                "[State Machine] FREE False, obs dist to ot lane: {} m".format(free_dist),
+                                throttle_duration_sec=1.0,
+                            )
+                            if closest_obs is None or min_gap > gap:
+                                closest_obs = obs
+                                min_gap = gap
+                else:
+                    if len(obstacle_predictions) != 0 and self.obstacles_prediction_id == obs.id:
+                        start_idx = 0
+                        end_idx = len(obstacle_predictions)
+                        if is_ot_wpnts:
+                            if ttc > 0:
+                                start_idx = min(int(ttc / 0.05), len(obstacle_predictions))
+                            if tt0 > 0:
+                                end_idx = min(int(tt0 / 0.05), len(obstacle_predictions))
+                        for obs_pred in obstacle_predictions[start_idx:end_idx]:
+                            wpnt_idx = np.argmin(abs(wpnts_data.array[:, 2] - obs_pred.pred_s))
+                            wpnt_d = wpnts_data.list[wpnt_idx].d_m
+                            min_dist = abs(wpnt_d - obs_pred.pred_d)
+                            free_dist = min_dist - obs.size / 2 - self.gb_ego_width_m / 2
+                            scaling_factor = np.clip(gap / free_scaling_reference_distance_m, 0.0, 1.0)
+                            if is_ot_wpnts:
+                                self.get_logger().warn(
+                                    f"free_dist: {free_dist}, lateral_width_m: {lateral_width_m}, "
+                                    f"scaling_factor: {scaling_factor}, obs.size: {obs.size}, "
+                                    f"wpnt_d:{wpnt_d}, obs_pred.pred_d: {obs_pred.pred_d} ",
+                                    throttle_duration_sec=0.5,
+                                )
+                            if free_dist < lateral_width_m * scaling_factor:
+                                is_free = False
+                                if closest_obs is None or min_gap > gap:
+                                    closest_obs = obs
+                                    min_gap = gap
+                    else:
+                        if not wpnts_data.is_closed and gap > max_gap:
+                            is_free = False
+                            if closest_obs is None or min_gap > gap:
+                                closest_obs = obs
+                                min_gap = gap
+                        elif gap < max_horizon:
+                            ot_d = 0
+                            if not is_gb_track_wpnts:
+                                avoid_wpnt_idx = np.argmin(abs(wpnts_data.array[:, 2] - obs.s_center))
+                                ot_d = wpnts_data.list[avoid_wpnt_idx].d_m
+                            min_dist = abs(ot_d - obs.d_center)
+                            free_dist = min_dist - obs.size / 2 - self.gb_ego_width_m / 2
+                            scaling_factor = np.clip(gap / free_scaling_reference_distance_m, 0.0, 1.0)
+                            if free_dist < lateral_width_m * scaling_factor:
+                                is_free = False
+                                if closest_obs is None or min_gap > gap:
+                                    closest_obs = obs
+                                    min_gap = gap
+        else:
+            is_free = True
+
+        wpnts_data.closest_target = closest_obs
+        wpnts_data.closest_gap = min_gap
+        return is_free
+
+    def _check_free_cartesian(self, wpnts_data) -> bool:
+        is_free = True
+        closest_obs = None
+        min_gap = None
+        min_horizon = wpnts_data.min_horizon
+        max_horizon = wpnts_data.max_horizon
+        free_scaling_reference_distance_m = wpnts_data.free_scaling_reference_distance_m
+        lateral_width_m = wpnts_data.lateral_width_m
+
+        obstacles = self.cur_obstacles_in_interest
+        if wpnts_data.is_init:
+            for obs in obstacles:
+                obs_s = obs.s_center
+                gap = (obs_s - self.cur_s) % self.max_s
+                if gap < max_horizon or min_horizon < (gap - self.max_s):
+                    dists = np.linalg.norm(wpnts_data.array[:, 0:2] - np.array([obs.x_m, obs.y_m]), axis=1)
+                    min_dist = np.min(dists)
+                    free_dist = min_dist - obs.size / 2 - self.gb_ego_width_m / 2
+                    scaling_factor = np.clip(gap / free_scaling_reference_distance_m, 0.0, 1.0)
+                    if free_dist < lateral_width_m * scaling_factor:
+                        is_free = False
+                        if closest_obs is None or min_gap > gap:
+                            closest_obs = obs
+                            min_gap = gap
+                        self.get_logger().info(
+                            f"[{self.name}] RECOVERY_FREE False, obs dist to recovery lane: {min_dist} m",
+                            throttle_duration_sec=1.0,
+                        )
+        else:
+            is_free = True
+        wpnts_data.closest_target = closest_obs
+        wpnts_data.closest_gap = min_gap
+        return is_free
+
+    def _expire_unused_ot_cache(self, wpnts_data, ttl_sec):
+        # Reference = last_used_sec, else the cached stamp (time the path was received).
+        if not wpnts_data.is_init:
+            return
+        ref = wpnts_data.last_used_sec
+        if ref is None:
+            ref = time_to_float(wpnts_data.stamp) if wpnts_data.stamp is not None else None
+        if ref is None:
+            return
+        if self.now_sec() - ref > ttl_sec:
+            wpnts_data.is_init = False
+            wpnts_data.closest_target = None
+            wpnts_data.last_used_sec = None
+
+    def _check_availability(self, wpnts, wpnts_data) -> bool:
+        if (self.now_sec() - time_to_float(wpnts_data.stamp)) > wpnts_data.killing_timer_sec:
+            wpnts_data.is_init = False
+            return bool(self._check_latest_wpnts(wpnts, wpnts_data))
+
+        if (self.now_sec() - time_to_float(wpnts_data.stamp)) > wpnts_data.hyst_timer_sec:
+            if self._check_latest_wpnts(wpnts, wpnts_data):
+                return True
+
+        if not self._check_on_spline(wpnts_data):
+            return bool(self._check_latest_wpnts(wpnts, wpnts_data))
+
+        return True
+
+    def _check_sustainability(self, src_wpnts, wpnts_data) -> bool:
+        if self._check_availability(src_wpnts, wpnts_data) and self._check_free_frenet(wpnts_data):
+            return True
+        return False
+
+    def _check_overtaking_mode(self) -> bool:
+        in_overtaking_sector = self._check_ot_sector()
+        if (
+            (in_overtaking_sector or self.dynamic_static_avoidance_enabled)
+            and (self.dynamic_static_avoidance_enabled or self._check_getting_closer(threshold_m=10.0))
+            and self._check_latest_wpnts(self.avoidance_wpnts, self.cur_avoidance_wpnts)
+            and self._check_free_frenet(self.cur_avoidance_wpnts)
+        ):
+            self.static_overtaking_mode = False
+            return True
+        else:
+            return False
+
+    def _check_static_overtaking_mode(self) -> bool:
+        if self.force_static_avoidance_path:
+            if self._check_latest_wpnts(self.static_avoidance_wpnts, self.cur_static_avoidance_wpnts):
+                self.static_overtaking_mode = True
+                return True
+            return False
+        if (
+            self.cur_vs < self.static_overtake_max_speed_mps
+            and self._check_getting_closer(threshold_m=7.0)
+            and self._check_latest_wpnts(self.static_avoidance_wpnts, self.cur_static_avoidance_wpnts)
+            and self._check_free_frenet(self.cur_static_avoidance_wpnts)
+        ):
+            self.static_overtaking_mode = True
+            return True
+        else:
+            return False
+
+    def _check_overtaking_mode_sustainability(self) -> bool:
+        if self.static_overtaking_mode:
+            if self.static_avoidance_abort_on_empty and (
+                self.static_avoidance_wpnts is None or len(self.static_avoidance_wpnts.wpnts) == 0
+            ):
+                self.static_overtaking_mode = False
+                return False
+            available = self._check_availability(self.static_avoidance_wpnts, self.cur_static_avoidance_wpnts)
+            if self.force_static_avoidance_path and available:
+                return True
+            if available and self._check_free_frenet(self.cur_static_avoidance_wpnts):
+                return True
+        else:
+            if self._check_availability(self.avoidance_wpnts, self.cur_avoidance_wpnts):
+                self.get_logger().debug("AVAILABLE")
+                if self._check_free_frenet(self.cur_avoidance_wpnts):
+                    return True
+        return False
+
+    ################
+    # HELPER FUNCS #
+    ################
+    def update_velocity(self, wpnts_msg, safety_factor=1.0):
+        if self.ggv is None or self.gb_wpnts is None:
+            return  # velocity replanning unavailable (no veh dyn info / no gb wpnts yet)
+        wpnts = wpnts_msg.wpnts
+        if len(wpnts) < 3:
+            return
+        kappa = np.array([wp.kappa_radpm for wp in wpnts])
+        el_lengths = np.array([
+            np.linalg.norm([
+                wpnts[i + 1].x_m - wpnts[i].x_m,
+                wpnts[i + 1].y_m - wpnts[i].y_m,
+            ])
+            for i in range(len(wpnts) - 1)
+        ])
+        # Bail if the path is degenerate: a zero-length segment or any non-finite input makes
+        # calc_vel_profile divide by zero -> NaN velocities that propagate into the local path
+        # and eventually the base_link TF. Leaving the original vx_mps untouched is the safe path.
+        if (el_lengths <= 1e-6).any() or not np.all(np.isfinite(el_lengths)) \
+                or not np.all(np.isfinite(kappa)):
+            self.get_logger().warn(
+                f"[{self.name}] degenerate path in update_velocity; keeping planner velocities",
+                throttle_duration_sec=1.0,
+            )
+            return
+
+        glb_start_idx = int(wpnts_msg.wpnts[-1].s_m / self.wpnt_dist)
+        v_end = self.gb_wpnts.wpnts[glb_start_idx % len(self.gb_wpnts.wpnts)].vx_mps
+
+        ax_max_machines_sf = self.ax_max_machines.copy()
+        b_ax_max_machines_sf = self.b_ax_max_machines.copy()
+        ax_max_machines_sf[:, 1] *= safety_factor
+        b_ax_max_machines_sf[:, 1] *= safety_factor
+
+        vx_profile = calc_vel_profile(
+            ax_max_machines=ax_max_machines_sf,
+            kappa=kappa,
+            el_lengths=el_lengths,
+            closed=False,
+            drag_coeff=self.pars["veh_params"]["dragcoeff"],
+            m_veh=self.pars["veh_params"]["mass"],
+            b_ax_max_machines=b_ax_max_machines_sf,
+            ggv=self.ggv,
+            v_max=self.pars["veh_params"]["v_max"],
+            filt_window=self.pars["vel_calc_opts"]["vel_profile_conv_filt_window"],
+            dyn_model_exp=self.pars["vel_calc_opts"]["dyn_model_exp"],
+            v_start=self.cur_vs,
+            v_end=v_end,
+        )
+
+        for i in range(len(vx_profile)):
+            wpnts_msg.wpnts[i].vx_mps = vx_profile[i]
+
+        ax_profile = tph.calc_ax_profile.calc_ax_profile(
+            vx_profile=vx_profile, el_lengths=el_lengths, eq_length_output=False
+        )
+        for i in range(len(ax_profile)):
+            wpnts_msg.wpnts[i].ax_mps2 = ax_profile[i]
+        wpnts[len(ax_profile)].ax_mps2 = ax_profile[-1]
+
+    def mincurv_splinification(self):
+        coords = np.empty((len(self.cur_gb_wpnts.list), 4))
+        for i, wpnt in enumerate(self.cur_gb_wpnts.list):
+            coords[i, 0] = wpnt.s_m
+            coords[i, 1] = wpnt.x_m
+            coords[i, 2] = wpnt.y_m
+            coords[i, 3] = wpnt.vx_mps
+        self.mincurv_spline_x = Spline(coords[:, 0], coords[:, 1])
+        self.mincurv_spline_y = Spline(coords[:, 0], coords[:, 2])
+        self.mincurv_spline_v = Spline(coords[:, 0], coords[:, 3])
+        self.get_logger().info(f"[{self.name}] Splinified Min Curve")
+
+    def ot_splinification(self):
+        coords = np.empty((len(self.overtake_wpnts), 5))
+        for i, wpnt in enumerate(self.overtake_wpnts):
+            coords[i, 0] = wpnt.s_m
+            coords[i, 1] = wpnt.x_m
+            coords[i, 2] = wpnt.y_m
+            coords[i, 3] = wpnt.d_m
+            coords[i, 4] = wpnt.vx_mps
+        coords = coords[coords[:, 0].argsort()]
+        # Drop non-finite rows and duplicate/non-increasing s: scipy Spline requires a
+        # strictly increasing x or it raises / returns NaN. A reversed or seam-jumped
+        # overtake path would otherwise poison every downstream spline eval with NaN.
+        coords = coords[np.isfinite(coords).all(axis=1)]
+        if len(coords) >= 2:
+            keep = np.concatenate([[True], np.diff(coords[:, 0]) > 1e-6])
+            coords = coords[keep]
+        if len(coords) < 4:
+            self.get_logger().warn(
+                f"[{self.name}] overtake wpnts degenerate ({len(coords)} usable); skipping splinification",
+                throttle_duration_sec=1.0,
+            )
+            return
+        self.ot_spline_x = Spline(coords[:, 0], coords[:, 1])
+        self.ot_spline_y = Spline(coords[:, 0], coords[:, 2])
+        self.ot_spline_d = Spline(coords[:, 0], coords[:, 3])
+        self.ot_spline_v = Spline(coords[:, 0], coords[:, 4])
+        self.get_logger().info(f"[{self.name}] Splinified Overtaking Curve")
+
+    def _find_nearest_ot_s(self) -> float:
+        half_search_dim = 5
+        idxs = [
+            i % self.num_ot_points
+            for i in range(self.cur_id_ot - half_search_dim, self.cur_id_ot + half_search_dim)
+        ]
+        ses = np.array([self.overtake_wpnts[i].s_m for i in idxs])
+        dists = np.abs(self.cur_s - ses)
+        chose_id = np.argmin(dists)
+        s_ot = idxs[chose_id]
+        s_ot %= self.num_ot_points
+        return s_ot
+
+    def get_splini_wpts(self) -> WpntArray:
+        if self.static_overtaking_mode:
+            wpnts = self.cur_static_avoidance_wpnts
+        else:
+            wpnts = self.cur_avoidance_wpnts
+
+        diff = np.linalg.norm(wpnts.array[:, 0:2] - self.current_position[:2], axis=1)
+        min_idx = np.argmin(diff)
+        avoidance_wpnts = wpnts.list[min_idx:min_idx + self.n_loc_wpnts]
+
+        if len(avoidance_wpnts) < self.n_loc_wpnts:
+            glb_start_idx = int(wpnts.list[-1].s_m / self.wpnt_dist) + 1
+            extra_wpnts = [
+                self.cur_gb_wpnts.list[(glb_start_idx + i) % len(self.cur_gb_wpnts.list)]
+                for i in range(self.n_loc_wpnts - len(avoidance_wpnts))
+            ]
+            avoidance_wpnts.extend(extra_wpnts)
+        return avoidance_wpnts
+
+    def get_recovery_wpts(self) -> WpntArray:
+        if self.cur_recovery_wpnts.is_init:
+            diff = np.linalg.norm(self.cur_recovery_wpnts.array[:, 0:2] - self.current_position[:2], axis=1)
+            min_idx = np.argmin(diff)
+            wpnts = self.cur_recovery_wpnts.list[min_idx:min_idx + self.n_loc_wpnts]
+            if len(wpnts) < self.n_loc_wpnts:
+                glb_start_idx = int(self.cur_recovery_wpnts.list[-1].s_m / self.wpnt_dist)
+                extra_wpnts = [
+                    self.cur_gb_wpnts.list[(glb_start_idx + i) % len(self.cur_gb_wpnts.list)]
+                    for i in range(self.n_loc_wpnts - len(wpnts))
+                ]
+                wpnts.extend(extra_wpnts)
+            return wpnts
+
+    def get_start_wpts(self) -> WpntArray:
+        if self.cur_start_wpnts.is_init:
+            diff = np.linalg.norm(self.cur_start_wpnts.array[:, 0:2] - self.current_position[:2], axis=1)
+            min_idx = np.argmin(diff)
+            start_wpnts = self.cur_start_wpnts.list[min_idx:min_idx + self.n_loc_wpnts]
+            if len(start_wpnts) < self.n_loc_wpnts:
+                glb_start_idx = int(self.cur_start_wpnts.list[-1].s_m / self.wpnt_dist) + 1
+                extra_wpnts = [
+                    self.cur_gb_wpnts.list[(glb_start_idx + i) % len(self.cur_gb_wpnts.list)]
+                    for i in range(self.n_loc_wpnts - len(start_wpnts))
+                ]
+                start_wpnts.extend(extra_wpnts)
+            return start_wpnts
+        else:
+            self.get_logger().debug(f"[{self.name}] No valid avoidance waypoints, passing global waypoints")
+
+    #######
+    # VIZ #
+    #######
+    def _pub_local_wpnts(self, wpts):
+        # DELETEALL as the first element of the SAME array (atomic clear+draw in
+        # one message) instead of a separate publish, so RViz2 doesn't flicker.
+        # Net result matches ROS1 (clear stale markers, then draw the new ones).
+        loc_markers = MarkerArray()
+        del_mrk = Marker()
+        del_mrk.header.stamp = self.get_clock().now().to_msg()
+        del_mrk.action = Marker.DELETEALL
+        loc_markers.markers.append(del_mrk)
+
+        loc_wpnts = WpntArray()
+        loc_wpnts.wpnts = wpts if wpts is not None else []
+        loc_wpnts.header.stamp = self.get_clock().now().to_msg()
+        loc_wpnts.header.frame_id = "map"
+
+        for i, wpnt in enumerate(loc_wpnts.wpnts):
+            mrk = Marker()
+            mrk.header.frame_id = "map"
+            mrk.type = mrk.SPHERE
+            mrk.scale.x = 0.15
+            mrk.scale.y = 0.15
+            mrk.scale.z = 0.15
+            mrk.color.a = 1.0
+            mrk.color.g = 1.0
+            mrk.id = i + 1  # 0 reserved for the DELETEALL marker (avoid duplicate id in the array)
+            mrk.pose.position.x = wpnt.x_m
+            mrk.pose.position.y = wpnt.y_m
+            mrk.pose.position.z = wpnt.vx_mps
+            mrk.pose.orientation.w = 1.0
+            loc_markers.markers.append(mrk)
+
+        self.loc_wpnt_pub.publish(loc_wpnts)
+        self.vis_loc_wpnt_pub.publish(loc_markers)
+
+    def visualize_state(self, state: str):
+        if self.first_visualization:
+            self.first_visualization = False
+            x0 = self.cur_gb_wpnts.list[0].x_m
+            y0 = self.cur_gb_wpnts.list[0].y_m
+            x1 = self.cur_gb_wpnts.list[1].x_m
+            y1 = self.cur_gb_wpnts.list[1].y_m
+            xy_norm = (
+                -np.array([y1 - y0, x0 - x1]) / np.linalg.norm([y1 - y0, x0 - x1])
+                * 1.25 * self.cur_gb_wpnts.list[0].d_left
+            )
+            self.x_viz = x0 + xy_norm[0]
+            self.y_viz = y0 + xy_norm[1]
+
+        mrk = Marker()
+        mrk.type = mrk.SPHERE
+        mrk.id = 1
+        mrk.header.frame_id = "map"
+        mrk.header.stamp = self.get_clock().now().to_msg()
+        mrk.color.a = 1.0
+        mrk.pose.position.x = float(self.x_viz)
+        mrk.pose.position.y = float(self.y_viz)
+        mrk.pose.position.z = 0.0
+        mrk.pose.orientation.w = 1.0
+        mrk.scale.x = 1.0
+        mrk.scale.y = 1.0
+        mrk.scale.z = 1.0
+
+        if state == "GB_TRACK":
+            mrk.color.b = 1.0
+        elif state == "OVERTAKE":
+            mrk.color.r = 1.0
+            mrk.color.g = 0.0
+            mrk.color.b = 0.0
+        elif state == "TRAILING":
+            mrk.color.r = 1.0
+            mrk.color.g = 1.0
+            mrk.color.b = 0.0
+        elif state == "ATTACK":
+            mrk.color.r = 1.0
+            mrk.color.g = 0.0
+            mrk.color.b = 1.0
+        elif state == "FTGONLY":
+            mrk.color.r = 1.0
+            mrk.color.g = 1.0
+            mrk.color.b = 1.0
+        elif state == "RACING_GAP":
+            mrk.color.r = 0.0
+            mrk.color.g = 1.0
+            mrk.color.b = 1.0
+        elif state == "ROLLING_SEARCH":
+            mrk.color.r = 1.0
+            mrk.color.g = 0.5
+            mrk.color.b = 0.0
+        elif state == "RECOVERY":
+            mrk.color.r = 0.0
+            mrk.color.g = 1.0
+            mrk.color.b = 0.0
+        else:
+            mrk.color.r = 1.0
+            mrk.color.g = 1.0
+            mrk.color.b = 1.0
+        self.state_mrk.publish(mrk)
+
+    def publish_not_ready_marker(self):
+        mrk = Marker()
+        mrk.type = mrk.TEXT_VIEW_FACING
+        mrk.id = 1
+        mrk.header.frame_id = "map"
+        mrk.header.stamp = self.get_clock().now().to_msg()
+        mrk.color.a = 1.0
+        mrk.color.r = 1.0
+        mrk.color.g = 0.0
+        mrk.color.b = 0.0
+        mrk.pose.position.x = float(np.mean([wpnt.x_m for wpnt in self.cur_gb_wpnts.list]))
+        mrk.pose.position.y = float(np.mean([wpnt.y_m for wpnt in self.cur_gb_wpnts.list]))
+        mrk.pose.position.z = 1.0
+        mrk.pose.orientation.w = 1.0
+        mrk.scale.x = 4.69
+        mrk.scale.y = 4.69
+        mrk.scale.z = 4.69
+        mrk.text = "BATTERY TOO LOW!!!"
+        self.emergency_pub.publish(mrk)
+
+    def update_waypoints(self):
+        if not self.cur_gb_wpnts.is_init:
+            self.cur_gb_wpnts.initialize_traj(self.gb_wpnts)
+        else:
+            self.cur_gb_wpnts.list = self.gb_wpnts.wpnts
+        self.cur_obstacles_in_interest = self.obstacles_in_interest
+        return
+
+    def get_overtaking_target(self):
+        if self.cur_gb_wpnts.closest_target is not None:
+            return [self.cur_gb_wpnts.closest_target]
+        if self.cur_recovery_wpnts.closest_target is not None:
+            return [self.cur_recovery_wpnts.closest_target]
+        else:
+            return []
+
+    def get_traling_target(self):
+        if self.local_wpnts_src == StateType.GB_TRACK and self.cur_gb_wpnts.closest_target is not None:
+            return [self.cur_gb_wpnts.closest_target]
+        elif self.local_wpnts_src == StateType.RECOVERY and self.cur_recovery_wpnts.closest_target is not None:
+            return [self.cur_recovery_wpnts.closest_target]
+        elif self.local_wpnts_src == StateType.OVERTAKE and self.ot_closest_target is not None:
+            return [self.ot_closest_target]
+        else:
+            return []
+
+    def get_farthest_target(self, local_wpnts_src):
+        if local_wpnts_src == StateType.GB_TRACK and self.cur_gb_wpnts.closest_target is not None:
+            closest_target = self.cur_gb_wpnts.closest_target
+            closest_gap = self.cur_gb_wpnts.closest_gap
+            if self.cur_avoidance_wpnts.closest_target is not None and closest_gap <= self.cur_avoidance_wpnts.closest_gap:
+                closest_gap = self.cur_avoidance_wpnts.closest_gap
+                closest_target = self.cur_avoidance_wpnts.closest_target
+                local_wpnts_src = StateType.OVERTAKE
+            if self.cur_static_avoidance_wpnts.closest_target is not None and \
+                    closest_gap < self.cur_static_avoidance_wpnts.closest_gap:
+                closest_gap = self.cur_static_avoidance_wpnts.closest_gap
+                closest_target = self.cur_static_avoidance_wpnts.closest_target
+                local_wpnts_src = StateType.OVERTAKE
+            if self.cur_start_wpnts.closest_target is not None and closest_gap < self.cur_start_wpnts.closest_gap:
+                closest_gap = self.cur_start_wpnts.closest_gap
+                closest_target = self.cur_start_wpnts.closest_target
+                local_wpnts_src = StateType.START
+            return [closest_target], local_wpnts_src
+
+        if local_wpnts_src == StateType.RECOVERY and self.cur_recovery_wpnts.closest_target is not None:
+            closest_target = self.cur_recovery_wpnts.closest_target
+            closest_gap = self.cur_recovery_wpnts.closest_gap
+            if self.cur_avoidance_wpnts.closest_target is not None and closest_gap < self.cur_avoidance_wpnts.closest_gap:
+                closest_gap = self.cur_avoidance_wpnts.closest_gap
+                closest_target = self.cur_avoidance_wpnts.closest_target
+                local_wpnts_src = StateType.OVERTAKE
+            if self.cur_static_avoidance_wpnts.closest_target is not None and \
+                    closest_gap < self.cur_static_avoidance_wpnts.closest_gap:
+                closest_gap = self.cur_static_avoidance_wpnts.closest_gap
+                closest_target = self.cur_static_avoidance_wpnts.closest_target
+                local_wpnts_src = StateType.OVERTAKE
+            if self.cur_start_wpnts.closest_target is not None and closest_gap < self.cur_start_wpnts.closest_gap:
+                closest_gap = self.cur_start_wpnts.closest_gap
+                closest_target = self.cur_start_wpnts.closest_target
+                local_wpnts_src = StateType.START
+            return [closest_target], local_wpnts_src
+
+        return [], local_wpnts_src
+
+    def check_ot_cloest_target(self):
+        if self.gb_closest_target is not None and self.ot_closest_target is not None and \
+                self.local_wpnts_src == StateType.GB_TRACK:
+            if self.ot_closest_gap > self.gb_closest_gap:
+                self.local_wpnts_src = StateType.OVERTAKE
+        elif self.cur_recovery_wpnts.closest_target is not None and self.ot_closest_target is not None and \
+                self.local_wpnts_src == StateType.RECOVERY:
+            if self.ot_closest_gap > self.cur_recovery_wpnts.closest_gap:
+                self.local_wpnts_src = StateType.OVERTAKE
+
+    def save_params_to_yaml(self):
+        # ROS1 dynamic_statemachine_server.save_yaml: persist the dynamic tunables to
+        # state_machine_params.yaml, preserving the other keys.
+        import yaml
+        try:
+            path = os.path.join(get_package_share_directory("stack_master"),
+                                "config", "state_machine_params.yaml")
+        except Exception:
+            self.get_logger().error(f"[{self.name}] cannot locate state_machine_params.yaml")
+            return
+        keys = ["lateral_width_gb_m", "lateral_width_ot_m", "overtaking_ttl_sec",
+                "splini_hyst_timer_sec", "splini_ttl", "pred_splini_ttl",
+                "emergency_break_horizon", "ftg_speed_mps", "ftg_timer_sec",
+                "ftg_active", "force_GBTRACK", "static_overtake_max_speed_mps"]
+        try:
+            with open(path, "r") as f:
+                data = yaml.safe_load(f) or {}
+            block = data.setdefault("state_machine", {}).setdefault("ros__parameters", {})
+            for k in keys:
+                if self.has_parameter(k):
+                    block[k] = self.get_parameter(k).value
+            block["save_params"] = False
+            with open(path, "w") as f:
+                yaml.dump(data, f, default_flow_style=False, sort_keys=False)
+            self.get_logger().info(f"[{self.name}] saved params to {path}")
+        except Exception as e:
+            self.get_logger().error(f"[{self.name}] failed to save params: {e}")
+
+    def _handle_momentary_params(self):
+        # Act on the rqt buttons outside the on-set callback so set_parameters() is safe.
+        if self._save_start_traj_requested:
+            self._save_start_traj_requested = False
+            self.save_start_traj_pub.publish(Bool(data=True))
+            self.set_parameters([rclpy.parameter.Parameter('save_start_traj', rclpy.Parameter.Type.BOOL, False)])
+        if self._save_params_requested:
+            self._save_params_requested = False
+            self.save_params_to_yaml()
+            self.set_parameters([rclpy.parameter.Parameter('save_params', rclpy.Parameter.Type.BOOL, False)])
+
+    #############
+    # MAIN LOOP #
+    #############
+    def loop(self):
+        self._handle_momentary_params()
+        if self.measuring:
+            start = time.perf_counter()
+
+        self.update_waypoints()
+        self.gb_closest_target = None
+        self.ot_closest_target = None
+        need_vel_planner = False
+
+        self.cur_gb_wpnts.closest_target = None
+        self.cur_recovery_wpnts.closest_target = None
+        self.cur_avoidance_wpnts.closest_target = None
+        self.cur_static_avoidance_wpnts.closest_target = None
+        self.cur_start_wpnts.closest_target = None
+
+        # Drop an OT path (dynamic/static) not selected as local_wpnts_src for >2 s, else the
+        # stale near-raceline path keeps passing _check_on_spline and flips GB<->OVERTAKE.
+        self._expire_unused_ot_cache(self.cur_avoidance_wpnts, 2.0)
+        self._expire_unused_ot_cache(self.cur_static_avoidance_wpnts, 2.0)
+
+        # safety check
+        if self.cur_volt < self.volt_threshold:
+            self.get_logger().error(
+                f"[{self.name}] VOLTS TOO LOW, STOP THE CAR", throttle_duration_sec=1.0
+            )
+            self.publish_not_ready_marker()
+
+        racing_gap_request = self._check_racing_gap_request()
+        rolling_path_search = self._check_rolling_path_search_request()
+        racing_gap_rejoin_path = self._check_racing_gap_rejoin_path()
+        racing_gap_latched = self._update_racing_gap_latch(racing_gap_request)
+        rolling_path_priority = (
+            (racing_gap_request or racing_gap_latched or rolling_path_search)
+            and self._check_rolling_path_priority()
+        )
+
+        if self.force_gbtrack_state:
+            self.cur_state = StateType.GB_TRACK
+            self.local_wpnts_src = StateType.GB_TRACK
+        elif self._check_only_ftg_zone():
+            self.cur_state = StateType.FTGONLY
+            self.local_wpnts_src = StateType.FTGONLY
+            self.get_logger().warn(f"[{self.name}] FTGONLY sector !!!")
+        elif self._check_empty_rolling_raceline():
+            self._clear_racing_gap_latch()
+            self.static_overtaking_mode = False
+            self.cur_state = StateType.GB_TRACK
+            self.local_wpnts_src = StateType.GB_TRACK
+            self.get_logger().info(
+                f"[{self.name}] Empty rolling path: continuing on global raceline",
+                throttle_duration_sec=1.0,
+            )
+        elif rolling_path_priority:
+            # A rolling spline that was already accepted remains authoritative
+            # over a later empty/GAP request until it ends or fails the normal
+            # state-machine collision check.
+            self._clear_racing_gap_latch()
+            self.cur_state = StateType.OVERTAKE
+            self.local_wpnts_src = StateType.OVERTAKE
+            self.get_logger().info(
+                f"[{self.name}] rolling path retained over Racing GAP request",
+                throttle_duration_sec=1.0,
+            )
+        elif racing_gap_rejoin_path:
+            # The rolling planner has verified a complete return spline against
+            # obstacles, track bounds and lidar. Follow it with the normal path
+            # controller instead of steering directly at one free lidar ray.
+            self._clear_racing_gap_latch()
+            self.cur_state = StateType.OVERTAKE
+            self.local_wpnts_src = StateType.OVERTAKE
+            self.get_logger().info(
+                f"[{self.name}] RACING_GAP -> rolling return spline",
+                throttle_duration_sec=1.0,
+            )
+        elif rolling_path_search:
+            # No FTG: follow the raceline through the normal controller at the
+            # controller-side crawl/stop limit while rolling planning retries.
+            self._clear_racing_gap_latch()
+            self.cur_state = StateType.ROLLING_SEARCH
+            self.local_wpnts_src = StateType.GB_TRACK
+            self.get_logger().warning(
+                f"[{self.name}] ROLLING_SEARCH: no path yet; crawling while replanning",
+                throttle_duration_sec=1.0,
+            )
+        elif racing_gap_latched:
+            self.cur_state = StateType.RACING_GAP
+            self.local_wpnts_src = StateType.RACING_GAP
+            self.get_logger().warn(
+                f"[{self.name}] RACING_GAP: rolling planner reported no valid path",
+                throttle_duration_sec=0.5,
+            )
+        elif self.cur_state == StateType.RACING_GAP:
+            close_to_raceline = self._check_close_to_raceline()
+            self.cur_state, self.local_wpnts_src = state_transitions.GlobalTrackingTransition(
+                self, close_to_raceline)
+        else:
+            self.cur_state, self.local_wpnts_src = self.state_transitions[self.cur_state](self)
+
+        if self.cur_state == StateType.TRAILING:
+            self.check_ot_cloest_target()
+            self.behavior_strategy.trailing_targets, self.local_wpnts_src = \
+                self.get_farthest_target(self.local_wpnts_src)
+        else:
+            self.behavior_strategy.trailing_targets = []
+
+        # Mark the chosen overtake cache as used so it isn't expired next frame.
+        if self.local_wpnts_src == StateType.OVERTAKE:
+            used = self.cur_static_avoidance_wpnts if self.static_overtaking_mode else self.cur_avoidance_wpnts
+            used.last_used_sec = self.now_sec()
+
+        self.behavior_strategy.overtaking_targets = self.get_overtaking_target()
+
+        local_wpnts = self.states[self.local_wpnts_src](self)
+
+        if self.cur_state == StateType.LOSTLINE:
+            self.cur_state = StateType.GB_TRACK
+
+        need_vel_planner = False
+        self.behavior_strategy.header.stamp = self.get_clock().now().to_msg()
+        self.behavior_strategy.local_wpnts = local_wpnts if local_wpnts is not None else []
+        self.behavior_strategy.state = self.cur_state.value
+        self.behavior_strategy.need_vel_planner = need_vel_planner
+
+        self.behavior_strategy_pub.publish(self.behavior_strategy)
+
+        # `OVERTAKE` alone also covers dynamic overtaking. Publish the actual
+        # selected static-path mode so the controller can scope its steering tune.
+        self.static_avoidance_active_pub.publish(Bool(data=bool(
+            self.local_wpnts_src == StateType.OVERTAKE and self.static_overtaking_mode
+        )))
+
+        self.state_pub.publish(String(data=self.cur_state.value))
+        self.visualize_state(state=self.cur_state.value)
+
+        self._pub_local_wpnts(local_wpnts)
+
+        if self.cur_state != StateType.TRAILING and self.cur_state != StateType.ATTACK:
+            self.ftg_counter = 0
+
+        overtaking_target_mrk = Marker()
+        overtaking_target_mrk.header.frame_id = "map"  # set always so the DELETEALL marker isn't dropped by RViz (empty frame)
+        if len(self.behavior_strategy.overtaking_targets) != 0:
+            overtaking_target_mrk.type = Marker.SPHERE
+            overtaking_target_mrk.scale.x = 0.5
+            overtaking_target_mrk.scale.y = 0.5
+            overtaking_target_mrk.scale.z = 0.5
+            overtaking_target_mrk.color.a = 1.0
+            overtaking_target_mrk.color.b = 1.0
+            overtaking_target_mrk.pose.position.x = self.behavior_strategy.overtaking_targets[0].x_m
+            overtaking_target_mrk.pose.position.y = self.behavior_strategy.overtaking_targets[0].y_m
+            overtaking_target_mrk.pose.orientation.w = 1.0
+        else:
+            overtaking_target_mrk.action = Marker.DELETEALL
+        self.overtaking_marker_pub.publish(overtaking_target_mrk)
+
+        trailing_target_mrk = Marker()
+        trailing_target_mrk.header.frame_id = "map"  # set always so the DELETEALL marker isn't dropped by RViz (empty frame)
+        if len(self.behavior_strategy.trailing_targets) != 0:
+            trailing_target_mrk.type = Marker.SPHERE
+            trailing_target_mrk.scale.x = 0.5
+            trailing_target_mrk.scale.y = 0.5
+            trailing_target_mrk.scale.z = 0.5
+            trailing_target_mrk.color.a = 1.0
+            trailing_target_mrk.color.g = 1.0
+            trailing_target_mrk.pose.position.x = self.behavior_strategy.trailing_targets[0].x_m
+            trailing_target_mrk.pose.position.y = self.behavior_strategy.trailing_targets[0].y_m
+            trailing_target_mrk.pose.orientation.w = 1.0
+        else:
+            trailing_target_mrk.action = Marker.DELETEALL
+        self.trailing_marker_pub.publish(trailing_target_mrk)
+
+        if self.measuring:
+            end = time.perf_counter()
+            self.latency_pub.publish(Float32(data=1.0 / (end - start)))
+
+
+# defined as entry point in setup.py:
+def main(args=None):
+    rclpy.init(args=args)
+    state_machine = StateMachine()
+    try:
+        rclpy.spin(state_machine)
+    except KeyboardInterrupt:
+        pass
+    state_machine.destroy_node()
+    if rclpy.ok():
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

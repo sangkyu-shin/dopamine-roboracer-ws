@@ -1,0 +1,6 @@
+image: dope1.png
+resolution: 0.050000
+origin: [-8.278597, -5.892874, 0.0]
+negate: 0
+occupied_thresh: 0.65
+free_thresh: 0.196
