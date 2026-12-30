@@ -13,6 +13,14 @@ DOPAMINE은 레이싱 트랙에서 차량의 현재 위치와 주변 장애물�
 - **팀명:** DOPAMINE
 - **팀원:** 신상규, 황다빈, 조동재, 김하은, 정수영
 
+## Race Demo
+
+
+
+https://github.com/user-attachments/assets/d4cfdb43-6e57-46bd-81b5-4ae4170bf8ac
+
+
+
 ## 주요 기능
 
 | 기능 | 설명 |
