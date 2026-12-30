@@ -1,12 +1,12 @@
 # DOPAMINE Racing Stack
 
-ROS 2 Jazzy 기반 DOPAMINE RoboRacer의 인지, 위치 추정, 경로 계획, 주행 상태 관리 및 차량 제어 패키지입니다.
+The ROS 2 Jazzy packages for DOPAMINE RoboRacer, covering perception, localization, path planning, driving state management, and vehicle control.
 
-프로젝트 개요, 시스템 구조, 설치 및 실행 방법은 [워크스페이스 README](../../README.md)를 참고하세요.
+See the [workspace README](../../README.md) for the project overview, system architecture, installation, and operation instructions.
 
 ## Development
 
-워크스페이스 루트에서 변경된 소스를 빌드합니다.
+Build modified source code from the workspace root.
 
 ```bash
 cd ~/dopamine-roboracer-ws
@@ -15,8 +15,8 @@ colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
 source install/setup.bash
 ```
 
-- 시뮬레이션 및 실차 실행: `stack_master/launch/race.launch.xml`
-- 주행 설정: [stack_master/config/](stack_master/config/)
-- 트랙 설정: [stack_master/maps/](stack_master/maps/)
-- 원본 코드 및 외부 라이브러리 출처: [SOURCE_ORIGINS.json](docs/SOURCE_ORIGINS.json)
-- 포함 범위 및 검증 기록: [EXPORT_SCOPE.md](docs/EXPORT_SCOPE.md), [VERIFICATION.md](docs/VERIFICATION.md)
+- Simulation and real-vehicle launch: `stack_master/launch/race.launch.xml`
+- Driving configuration: [stack_master/config/](stack_master/config/)
+- Track configuration: [stack_master/maps/](stack_master/maps/)
+- Original source code and external library provenance: [SOURCE_ORIGINS.json](docs/SOURCE_ORIGINS.json)
+- Included components and verification records: [EXPORT_SCOPE.md](docs/EXPORT_SCOPE.md), [VERIFICATION.md](docs/VERIFICATION.md)
